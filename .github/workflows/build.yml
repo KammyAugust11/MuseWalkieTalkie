@@ -24,7 +24,21 @@ jobs:
           gradle-version: '8.7'
 
       - name: Build debug APK
-        run: gradle assembleDebug --stacktrace
+        shell: bash
+        run: |
+          gradle assembleDebug --stacktrace --console=plain 2>&1 | tee /tmp/build-output.txt
+          exit ${PIPESTATUS[0]}
+
+      - name: Report build failure in job summary
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo '## Gradle output (last 150 lines)'
+            echo '```text'
+            tail -n 150 /tmp/build-output.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
