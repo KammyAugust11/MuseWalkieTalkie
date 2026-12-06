@@ -4,6 +4,12 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- モック実装は通信しないが、実接続の残課題に備えて宣言しておく -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 音声モードの切り替え（Bluetooth通話回線へのルーティング）に必要 -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- API 30以下でBluetoothヘッドセットの接続状態を参照するために必要 -->
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <!-- API 31以降でBluetooth SCOデバイスへ音声を寄せるために必要（拒否されても従来動作で継続） -->
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <!-- 端末にGoogle音声認識アプリ(com.google.android.googlequicksearchbox)が
          存在するかの問い合わせをAndroid 11以降で許可するために必要 -->
     <queries>

@@ -3,6 +3,7 @@ package org.eu.ankodayo.musewalkietalkie
 import android.Manifest
 import android.content.pm.PackageManager
 import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -30,6 +31,7 @@ import org.eu.ankodayo.musewalkietalkie.ui.SplashScreen
  * 責務は最小限に留める：
  *  - 起動画面（スプラッシュ）の表示
  *  - RECORD_AUDIOのランタイムパーミッション要求
+ *  - BLUETOOTH_CONNECTのランタイムパーミッション要求（API 31以降、任意）
  *  - VoiceConversationController（ViewModel）とComposeツリーの接続
  *
  * 会話プロトコルのロジックはすべて VoiceConversationController に閉じている。
@@ -45,6 +47,15 @@ class MainActivity : ComponentActivity() {
         controller.onMicPermissionResult(granted)
     }
 
+    // 拒否されても従来動作（本体スピーカー/マイク）で会話は継続できるため、
+    // 結果に対する処理は持たない。ルーティング可否はBluetoothCallAudio側で
+    // 接続のたびに判定する。
+    private val requestBluetoothConnectPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) {
+        // 何もしない（上記コメント参照）。
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // 会話中に画面が消灯すると音声認識が止まるため、表示中は消灯させない。
@@ -53,6 +64,7 @@ class MainActivity : ComponentActivity() {
         volumeControlStream = AudioManager.STREAM_MUSIC
         if (savedInstanceState == null) {
             checkAndRequestMicPermission()
+            checkAndRequestBluetoothConnectPermission()
         }
         setContent {
             MaterialTheme {
@@ -83,6 +95,20 @@ class MainActivity : ComponentActivity() {
         // 設定アプリ側で権限を変更して戻ってきた場合に備えて、毎回状態を取り直す。
         // ここでは拒否時のエラー表示は出さない（出すのは要求ダイアログの結果のみ）。
         controller.onMicPermissionResult(isMicPermissionGranted(), notifyIfDenied = false)
+    }
+
+    /** API 31以降でのみ必要な権限。それ未満では常に許可扱いにする。 */
+    private fun isBluetoothConnectGranted(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.BLUETOOTH_CONNECT,
+            ) == PackageManager.PERMISSION_GRANTED
+
+    private fun checkAndRequestBluetoothConnectPermission() {
+        if (!isBluetoothConnectGranted()) {
+            requestBluetoothConnectPermission.launch(Manifest.permission.BLUETOOTH_CONNECT)
+        }
     }
 
     private fun isMicPermissionGranted(): Boolean =

@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import org.eu.ankodayo.musewalkietalkie.client.MockMuseConversationClient
 import org.eu.ankodayo.musewalkietalkie.client.MuseConversationClient
+import org.eu.ankodayo.musewalkietalkie.voice.BluetoothCallAudio
 import org.eu.ankodayo.musewalkietalkie.voice.SpeechRecognizerWrapper
 import org.eu.ankodayo.musewalkietalkie.voice.TextToSpeechWrapper
 import kotlinx.coroutines.CancellationException
@@ -79,6 +80,7 @@ class VoiceConversationController(
 
     private val speechRecognizer = SpeechRecognizerWrapper(application)
     private val textToSpeech = TextToSpeechWrapper(application)
+    private val bluetoothCallAudio = BluetoothCallAudio(application)
     private var recordingTimeoutJob: Job? = null
     private var micOpenJob: Job? = null
     private var emptyTurnCount = 0
@@ -107,6 +109,9 @@ class VoiceConversationController(
     fun startConversation() {
         if (_uiState.value.conversationState != ConversationState.IDLE) return
         emptyTurnCount = 0
+        // 会話がアクティブになる地点で、Bluetoothヘッドセットがあれば通話回線へ寄せる
+        // （未接続・未許可なら何も起きず、従来動作のまま）。
+        bluetoothCallAudio.start()
         val greeting = "こんにちは。Museです。ご用件をどうぞ"
         appendEntry(ConversationEntry.Speaker.ASSISTANT, greeting)
         speak(greeting)
@@ -176,6 +181,7 @@ class VoiceConversationController(
     private fun transitionToListening() {
         if (!_uiState.value.isMicPermissionGranted) {
             postError("マイク権限が必要です")
+            bluetoothCallAudio.stop()
             _uiState.update { it.copy(conversationState = ConversationState.IDLE) }
             return
         }
@@ -203,6 +209,7 @@ class VoiceConversationController(
                     // 回復不能なエラー（権限不足など）の場合は待機状態に戻す。
                     cancelRecordingTimeout()
                     speechRecognizer.stop()
+                    bluetoothCallAudio.stop()
                     _uiState.update {
                         it.copy(conversationState = ConversationState.IDLE, liveRecognizedText = "")
                     }
@@ -286,6 +293,7 @@ class VoiceConversationController(
                 ConversationEntry.Speaker.SYSTEM,
                 "(発話がないため待機に戻りました。「会話を開始」で再開できます)",
             )
+            bluetoothCallAudio.stop()
             _uiState.update { it.copy(conversationState = ConversationState.IDLE) }
             return
         }
@@ -313,6 +321,7 @@ class VoiceConversationController(
         cancelRecordingTimeout()
         cancelMicOpen()
         speechRecognizer.stop()
+        bluetoothCallAudio.stop()
         textToSpeech.shutdown()
     }
 }

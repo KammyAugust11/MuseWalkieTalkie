@@ -224,8 +224,10 @@ class SpeechRecognizerWrapper(
 
     // 認識の開始・終了ビープは認識サービス側が鳴らす音で、公式のオフスイッチは
     // 存在しない。そのため、ビープが鳴る短い区間だけ対象ストリームの音量を
-    // 絞ってやり過ごす。読み上げ（TTS）も STREAM_MUSIC を使うので、読み上げが
-    // 始まる可能性のある地点では必ず元の音量に戻すこと。
+    // 絞ってやり過ごす。読み上げ（TTS）は USAGE_VOICE_COMMUNICATION を使うため
+    // STREAM_MUSIC には乗らないが、ビープ自体は端末により MUSIC/NOTIFICATION に
+    // 乗るため、従来どおり両ストリームを絞る。読み上げや次ターンの認識が始まる
+    // 可能性のある地点では必ず元の音量に戻すこと。
     private fun duckBeep() {
         if (beepDucked) return
         val am = audioManager ?: return

@@ -1,6 +1,7 @@
 package org.eu.ankodayo.musewalkietalkie.voice
 
 import android.content.Context
+import android.media.AudioAttributes
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
@@ -92,6 +93,15 @@ class TextToSpeechWrapper(
             warning = "日本語の読み上げ音声がありません。端末の「テキスト読み上げ」設定で日本語音声を追加してください"
         }
         engine.setOnUtteranceProgressListener(createProgressListener())
+        // 読み上げを通話用途の音声として扱い、会話中に BluetoothCallAudio が
+        // 通信デバイス（SCOヘッドセット等）へ寄せた場合はそちらから鳴らす。
+        // Bluetooth未使用時は従来どおり本体側から再生される。
+        engine.setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build(),
+        )
         isReady = true
 
         // 初期化完了前にspeak()が呼ばれていた場合はここで読み上げる。
