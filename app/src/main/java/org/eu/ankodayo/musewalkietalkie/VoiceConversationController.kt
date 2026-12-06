@@ -5,8 +5,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import org.eu.ankodayo.musewalkietalkie.client.BridgeSettings
 import org.eu.ankodayo.musewalkietalkie.client.MockMuseConversationClient
+import org.eu.ankodayo.musewalkietalkie.client.MuseBridgeException
 import org.eu.ankodayo.musewalkietalkie.client.MuseConversationClient
+import org.eu.ankodayo.musewalkietalkie.client.WebViewMuseConversationClient
 import org.eu.ankodayo.musewalkietalkie.voice.BluetoothCallAudio
 import org.eu.ankodayo.musewalkietalkie.voice.SpeechRecognizerWrapper
 import org.eu.ankodayo.musewalkietalkie.voice.TextToSpeechWrapper
@@ -27,6 +30,13 @@ import kotlinx.coroutines.launch
  *   LISTENING --(「オーバー」検出 / ボタン / 60秒タイムアウト)--> SENDING
  *   SENDING --(応答受信)--> SPEAKING（ループ）
  *   LISTENING --(無言が続いた / 回復不能なエラー)--> IDLE
+ *   SENDING --(ログイン切れ等、Muse画面での操作が必要な失敗)--> SPEAKING(案内) --> IDLE
+ *
+ * 送信先は設定で切り替わる：
+ *   - 通常: [WebViewMuseConversationClient]（MuseのWeb画面経由で本物のあんこへ）
+ *   - 開発用: [MockMuseConversationClient]（定型文。設定画面で明示的に選んだ場合のみ）
+ * 実接続が失敗してもモックへ自動で切り替えることはしない（偽の返事が
+ * あんこの声として読み上げられるのを防ぐため）。
  *
  * マイクのミュートは「SPEAKING/SENDING/IDLE中はSpeechRecognizerWrapperを
  * 起動しない」ことで実現し、ハードウェア的なミュートAPIには依存しない。
@@ -36,7 +46,6 @@ import kotlinx.coroutines.launch
  */
 class VoiceConversationController(
     application: Application,
-    private val client: MuseConversationClient = MockMuseConversationClient(),
 ) : AndroidViewModel(application) {
 
     companion object {
@@ -53,11 +62,12 @@ class VoiceConversationController(
         /** 何も聞き取れないターンがこの回数続いたら、会話を終えて待機に戻す。 */
         private const val MAX_EMPTY_TURNS = 2
 
-        /**
-         * 既定のViewModelファクトリでは (Application) のみのコンストラクタが
-         * 探されるため、clientにデフォルト値がある本クラスは生成に失敗する。
-         * MainActivityからはこのファクトリ経由で取得すること。
-         */
+        /** 読み上げる返事の最大文字数。超えた分は省略して画面で読んでもらう。 */
+        private const val MAX_SPOKEN_CHARS = 1_200
+
+        private val URL_PATTERN = Regex("https?://\\S+")
+
+        /** MainActivityからはこのファクトリ経由で取得すること。 */
         fun factory(application: Application): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
@@ -73,17 +83,38 @@ class VoiceConversationController(
         val remainingRecordingMs: Long = RECORDING_TIME_LIMIT_MS,
         val errorMessage: String? = null,
         val isMicPermissionGranted: Boolean = false,
+        /**
+         * Muse画面への切り替え要求。値が増えるたびに画面側がMuse画面のタブへ切り替える
+         * （ログイン切れなど、利用者の操作が必要な失敗のとき）。
+         */
+        val museTabRequest: Int = 0,
     )
 
     private val _uiState = MutableStateFlow(UiState())
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
+
+    /** 橋渡しの設定（専用チャットのURL、セレクタ、モック切り替え）。 */
+    val bridgeSettings = BridgeSettings(application)
+
+    /** 実接続。WebView本体は画面側（MainActivity）が作って預ける。 */
+    val museClient = WebViewMuseConversationClient(bridgeSettings)
+
+    private val mockClient = MockMuseConversationClient()
+
+    /** いまの設定での送信先。 */
+    private val client: MuseConversationClient
+        get() = if (bridgeSettings.useMock) mockClient else museClient
 
     private val speechRecognizer = SpeechRecognizerWrapper(application)
     private val textToSpeech = TextToSpeechWrapper(application)
     private val bluetoothCallAudio = BluetoothCallAudio(application)
     private var recordingTimeoutJob: Job? = null
     private var micOpenJob: Job? = null
+    private var startJob: Job? = null
     private var emptyTurnCount = 0
+
+    /** いまの読み上げが終わったら、録音に移らず待機へ戻るかどうか。 */
+    private var idleAfterSpeaking = false
 
     init {
         textToSpeech.initialize { _, message ->
@@ -108,13 +139,30 @@ class VoiceConversationController(
     /** 画面の「会話を開始」ボタン。IDLE状態からのみ有効。 */
     fun startConversation() {
         if (_uiState.value.conversationState != ConversationState.IDLE) return
-        emptyTurnCount = 0
-        // 会話がアクティブになる地点で、Bluetoothヘッドセットがあれば通話回線へ寄せる
-        // （未接続・未許可なら何も起きず、従来動作のまま）。
-        bluetoothCallAudio.start()
-        val greeting = "こんにちは。Museです。ご用件をどうぞ"
-        appendEntry(ConversationEntry.Speaker.ASSISTANT, greeting)
-        speak(greeting)
+        if (startJob?.isActive == true) return // 接続確認中の二度押しを無視する
+        startJob = viewModelScope.launch {
+            // 先にMuse側と会話できる状態かを確かめる（ログイン切れ・画面変更の検出）。
+            val problem = client.preflight()
+            if (_uiState.value.conversationState != ConversationState.IDLE) return@launch
+            if (problem != null) {
+                appendEntry(ConversationEntry.Speaker.SYSTEM, "(${problem.spokenMessage})")
+                postError(problem.spokenMessage)
+                requestMuseTab()
+                return@launch
+            }
+            emptyTurnCount = 0
+            // 会話がアクティブになる地点で、Bluetoothヘッドセットがあれば通話回線へ寄せる
+            // （未接続・未許可なら何も起きず、従来動作のまま）。
+            bluetoothCallAudio.start()
+            // この案内はアプリ自身の声であり、あんこの発言ではないのでシステム扱いで記録する。
+            val greeting = if (bridgeSettings.useMock) {
+                "モックモードです。あんこには接続していません。ご用件をどうぞ"
+            } else {
+                "あんこに接続しました。ご用件をどうぞ"
+            }
+            appendEntry(ConversationEntry.Speaker.SYSTEM, greeting)
+            speak(greeting)
+        }
     }
 
     /**
@@ -134,12 +182,33 @@ class VoiceConversationController(
     private fun stopSpeakingAndListen() {
         cancelMicOpen()
         textToSpeech.stopSpeaking()
-        transitionToListening()
+        if (idleAfterSpeaking) {
+            // 会話終了の案内を止めた場合は、録音に移らずそのまま待機へ戻る。
+            goIdle()
+        } else {
+            transitionToListening()
+        }
+    }
+
+    /** 会話を終えて待機に戻る。 */
+    private fun goIdle() {
+        idleAfterSpeaking = false
+        cancelMicOpen()
+        cancelRecordingTimeout()
+        bluetoothCallAudio.stop()
+        _uiState.update {
+            it.copy(conversationState = ConversationState.IDLE, liveRecognizedText = "")
+        }
     }
 
     // ---- SPEAKING -------------------------------------------------------
-    private fun speak(text: String) {
+    /**
+     * @param thenIdle true の場合、「オーバー」を付けずに読み上げ、読了後は録音に
+     *   移らず待機へ戻る（会話を続けられない失敗の案内用）。
+     */
+    private fun speak(text: String, thenIdle: Boolean = false) {
         cancelMicOpen()
+        idleAfterSpeaking = thenIdle
         // ここでerrorMessageを消さない（直前に出した「送信に失敗しました」等が
         // 画面に表示される前に消えてしまうため）。消すのは表示後のclearError()に任せる。
         _uiState.update { it.copy(conversationState = ConversationState.SPEAKING) }
@@ -147,6 +216,10 @@ class VoiceConversationController(
             text,
             object : TextToSpeechWrapper.Listener {
                 override fun onSpeakingFinished() {
+                    if (thenIdle) {
+                        if (_uiState.value.conversationState == ConversationState.SPEAKING) goIdle()
+                        return
+                    }
                     // 読み上げ本文の末尾の「オーバー」が読了した = ユーザーへの発話権移譲。
                     // スピーカーの音が消えるのを少し待ってからマイクを開く。
                     scheduleMicOpen(MIC_OPEN_DELAY_MS)
@@ -154,9 +227,14 @@ class VoiceConversationController(
 
                 override fun onSpeakingError(message: String) {
                     postError(message)
+                    if (thenIdle) {
+                        if (_uiState.value.conversationState == ConversationState.SPEAKING) goIdle()
+                        return
+                    }
                     scheduleMicOpen(0L)
                 }
             },
+            appendEndKeyword = !thenIdle,
         )
     }
 
@@ -270,12 +348,59 @@ class VoiceConversationController(
             } catch (e: CancellationException) {
                 // 画面終了などによる中断。エラー扱いにせずそのまま終了する。
                 throw e
+            } catch (e: MuseBridgeException) {
+                handleBridgeFailure(e)
+                return@launch
             } catch (e: Exception) {
-                postError("送信に失敗しました:${e.message}")
-                "すみません、通信エラーが発生しました"
+                handleBridgeFailure(
+                    MuseBridgeException(
+                        MuseBridgeException.Kind.NOT_SENT,
+                        "送信に失敗しました。Muse画面を確認してください",
+                        e.message.orEmpty(),
+                    ),
+                )
+                return@launch
             }
+            if (response.isBlank()) {
+                handleBridgeFailure(
+                    MuseBridgeException(MuseBridgeException.Kind.NO_REPLY, "あんこから応答がありません"),
+                )
+                return@launch
+            }
+            // 画面の記録には返事をそのまま残し、読み上げにはURL等を整えたものを使う。
             appendEntry(ConversationEntry.Speaker.ASSISTANT, response)
-            speak(response)
+            speak(toSpokenText(response))
+        }
+    }
+
+    /**
+     * Museとの橋渡しが失敗したときの処理。失敗の種類ごとに違う文言を読み上げる。
+     *  - 返事が来ないだけ: 案内を読み上げて録音に戻る（会話は続ける）
+     *  - 利用者の操作が必要: 案内を読み上げて待機に戻り、Muse画面へ切り替える
+     * いずれの場合も、モックの返事で代用することはしない。
+     */
+    private fun handleBridgeFailure(error: MuseBridgeException) {
+        appendEntry(ConversationEntry.Speaker.SYSTEM, "(${error.spokenMessage})")
+        postError(error.spokenMessage)
+        if (error.needsUserAction) {
+            requestMuseTab()
+            speak(error.spokenMessage, thenIdle = true)
+        } else {
+            speak("${error.spokenMessage}。もう一度どうぞ")
+        }
+    }
+
+    private fun requestMuseTab() {
+        _uiState.update { it.copy(museTabRequest = it.museTabRequest + 1) }
+    }
+
+    /** 返事を読み上げ向けに整える（URLを読み上げない、長すぎる返事は途中まで）。 */
+    private fun toSpokenText(reply: String): String {
+        val withoutUrls = URL_PATTERN.replace(reply, "リンク")
+        return if (withoutUrls.length > MAX_SPOKEN_CHARS) {
+            withoutUrls.take(MAX_SPOKEN_CHARS) + "。続きは画面で確認してください"
+        } else {
+            withoutUrls
         }
     }
 
@@ -297,10 +422,9 @@ class VoiceConversationController(
             _uiState.update { it.copy(conversationState = ConversationState.IDLE) }
             return
         }
+        // 聞き返しはアプリ自身の声なので、あんこの発言としては記録しない。
         appendEntry(ConversationEntry.Speaker.SYSTEM, "(発話が認識できませんでした)")
-        val retryPrompt = "聞き取れませんでした。もう一度お願いします"
-        appendEntry(ConversationEntry.Speaker.ASSISTANT, retryPrompt)
-        speak(retryPrompt)
+        speak("聞き取れませんでした。もう一度お願いします")
     }
 
     // ---- ヘルパー ----------------------------------------------------------
@@ -320,6 +444,7 @@ class VoiceConversationController(
         super.onCleared()
         cancelRecordingTimeout()
         cancelMicOpen()
+        startJob?.cancel()
         speechRecognizer.stop()
         bluetoothCallAudio.stop()
         textToSpeech.shutdown()

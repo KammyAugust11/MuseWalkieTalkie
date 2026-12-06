@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- SpeechRecognizerでマイクを使うために必須 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <!-- モック実装は通信しないが、実接続の残課題に備えて宣言しておく -->
+    <!-- MuseのWeb画面（WebView）への接続に必須 -->
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- 音声モードの切り替え（Bluetooth通話回線へのルーティング）に必要 -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
@@ -35,6 +35,7 @@
             android:exported="true"
             android:screenOrientation="portrait"
             android:configChanges="orientation|screenSize|keyboardHidden"
+            android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.MuseWalkieTalkie">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

@@ -7,22 +7,37 @@ import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import org.eu.ankodayo.musewalkietalkie.ui.ConversationScreen
+import org.eu.ankodayo.musewalkietalkie.ui.MuseWebScreen
+import org.eu.ankodayo.musewalkietalkie.ui.SettingsScreen
 import org.eu.ankodayo.musewalkietalkie.ui.SplashScreen
 
 /**
@@ -33,6 +48,11 @@ import org.eu.ankodayo.musewalkietalkie.ui.SplashScreen
  *  - RECORD_AUDIOのランタイムパーミッション要求
  *  - BLUETOOTH_CONNECTのランタイムパーミッション要求（API 31以降、任意）
  *  - VoiceConversationController（ViewModel）とComposeツリーの接続
+ *  - 「会話」「Muse画面」「設定」の3タブの切り替え
+ *
+ * Muse画面（WebView）は、どのタブを表示していても常に画面の一番下の層に置いたままに
+ * する。画面から外すとページ内の処理が止められ、あんこの返事を拾えなくなるため、
+ * 他のタブはその上に不透明な面を重ねて表示する。
  *
  * 会話プロトコルのロジックはすべて VoiceConversationController に閉じている。
  */
@@ -74,20 +94,84 @@ class MainActivity : ComponentActivity() {
                         delay(SPLASH_DURATION_MS)
                         showSplash = false
                     }
+                    var tab by rememberSaveable { mutableStateOf(AppTab.CONVERSATION) }
+                    val uiState by controller.uiState.collectAsStateWithLifecycle()
+
+                    // ログイン切れなど、Muse側での操作が必要になったらMuse画面へ切り替える。
+                    LaunchedEffect(uiState.museTabRequest) {
+                        if (uiState.museTabRequest > 0) tab = AppTab.MUSE
+                    }
+
+                    // 戻るボタン：Muse画面ではページを戻り、戻れなければ会話タブへ。
+                    BackHandler(enabled = tab != AppTab.CONVERSATION) {
+                        if (tab != AppTab.MUSE || !controller.museClient.goBack()) {
+                            tab = AppTab.CONVERSATION
+                        }
+                    }
+
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                        ) {
+                            // 一番下の層：Muse画面。常に置いたままにする（上のコメント参照）。
+                            MuseWebScreen(client = controller.museClient)
+                            // 他のタブは不透明な面を重ねて表示する。
+                            if (tab != AppTab.MUSE) {
+                                Surface(modifier = Modifier.fillMaxSize()) {
+                                    when (tab) {
+                                        AppTab.SETTINGS -> SettingsScreen(
+                                            settings = controller.bridgeSettings,
+                                            onUserAgentChanged = controller.museClient::applyUserAgent,
+                                        )
+                                        else -> ConversationScreen(
+                                            uiState = uiState,
+                                            onStartConversation = controller::startConversation,
+                                            onMainButtonPressed = controller::onMainButtonPressed,
+                                            onErrorShown = controller::clearError,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        NavigationBar {
+                            NavigationBarItem(
+                                selected = tab == AppTab.CONVERSATION,
+                                onClick = { tab = AppTab.CONVERSATION },
+                                icon = { Icon(Icons.Filled.Mic, contentDescription = null) },
+                                label = { Text("会話") },
+                            )
+                            NavigationBarItem(
+                                selected = tab == AppTab.MUSE,
+                                onClick = { tab = AppTab.MUSE },
+                                icon = { Icon(Icons.Filled.Public, contentDescription = null) },
+                                label = { Text("Muse画面") },
+                            )
+                            NavigationBarItem(
+                                selected = tab == AppTab.SETTINGS,
+                                onClick = { tab = AppTab.SETTINGS },
+                                icon = { Icon(Icons.Filled.Settings, contentDescription = null) },
+                                label = { Text("設定") },
+                            )
+                        }
+                    }
+
+                    // 起動画面は全体の上に重ねる（裏でMuse画面の読み込みを先に進めておく）。
                     if (showSplash) {
-                        SplashScreen()
-                    } else {
-                        val uiState by controller.uiState.collectAsStateWithLifecycle()
-                        ConversationScreen(
-                            uiState = uiState,
-                            onStartConversation = controller::startConversation,
-                            onMainButtonPressed = controller::onMainButtonPressed,
-                            onErrorShown = controller::clearError,
-                        )
+                        Surface(modifier = Modifier.fillMaxSize()) {
+                            SplashScreen()
+                        }
                     }
                 }
             }
         }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        // ログイン状態を端末に書き出しておく（アプリが終了させられても維持されるように）。
+        controller.museClient.flushCookies()
     }
 
     override fun onResume() {
@@ -129,3 +213,6 @@ class MainActivity : ComponentActivity() {
         private const val SPLASH_DURATION_MS = 1400L
     }
 }
+
+/** 画面下部のタブ。 */
+enum class AppTab { CONVERSATION, MUSE, SETTINGS }

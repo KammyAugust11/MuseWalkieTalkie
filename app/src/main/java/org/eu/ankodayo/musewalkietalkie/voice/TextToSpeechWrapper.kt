@@ -116,10 +116,14 @@ class TextToSpeechWrapper(
      * 本文を読み上げる。末尾には自動的に「$endKeyword。」を付加する。
      * 初期化が完了していない場合は、完了後に自動的に読み上げを開始する。
      * メインスレッドから呼ぶこと。
+     *
+     * @param appendEndKeyword false にすると「$endKeyword」を付けずに読み上げる。
+     *   読み上げ後に会話を終える案内（ログイン切れ等）で、発話権を渡す合図を
+     *   出さないために使う。
      */
-    fun speak(text: String, listener: Listener) {
+    fun speak(text: String, listener: Listener, appendEndKeyword: Boolean = true) {
         this.listener = listener
-        val withEndKeyword = buildSpeechText(text)
+        val withEndKeyword = if (appendEndKeyword) buildSpeechText(text) else text.trim()
         if (initFailed) {
             mainHandler.post {
                 if (this.listener === listener) {

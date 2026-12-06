@@ -27,16 +27,20 @@ MuseのWeb画面）だけで成立する「擬似音声モード」を設計し�
 - `voice/SpeechRecognizerWrapper` — 「オーバー」検出つき音声認識
 - `voice/TextToSpeechWrapper` — 末尾に「オーバー」を自動付加する読み上げ
 - `client/MuseConversationClient` — 送信の抽象化インターフェース
-- `client/MockMuseConversationClient` — 会話サイクル確認用モック（現在の既定）
-- `client/WebViewMuseConversationClient` — MuseのWeb画面をWebViewで包む実接続スケッチ
+- `client/WebViewMuseConversationClient` — MuseのWeb画面をWebViewで包む実接続（現在の既定）
+- `client/MuseBridgeScripts` — Museの画面に注入するJavaScript（入力・送信・返事の監視・画面構造の採取）
+- `client/BridgeSettings` — 専用チャットのURLやセレクタなど、後から直せる設定
+- `client/MockMuseConversationClient` — 会話サイクル確認用モック（設定画面で明示的に選んだ場合のみ）
+- `ui/MuseWebScreen` / `ui/SettingsScreen` — Muse画面（ログイン・承認・調査用）と設定画面
 
-Muse側の接続は、自作デスクトップクライアントと同じくWebView方式を想定しています。
+Muse側の接続は、自作デスクトップクライアントと同じくWebView方式です。
 
 ## 状態
 
-プロトタイプ（v0.1.0-prototype）。モック接続で会話サイクルが回るところまで。
-実接続（WebViewブリッジ）に向けては、DOMセレクタの確定、応答完了検知の精度、
-ログイン状態の維持、JavascriptInterfaceのドメイン制限ガードなどが残課題です。
+プロトタイプ。WebView経由の実接続を実装済みですが、セレクタは自動判定（推測）の段階です。
+Muse画面の「画面構造を採取」で実際の構造を確認し、設定画面のセレクタを確定させる必要があります。
+実接続が失敗してもモックへ自動で切り替えることはしません（偽の返事をあんこの声として
+読み上げないため）。
 
 ## ビルド
 
