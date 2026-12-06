@@ -2,6 +2,7 @@ package org.eu.ankodayo.musewalkietalkie.voice
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -50,6 +51,9 @@ class SpeechRecognizerWrapper(
         /** エラー後に次のセッションを始めるまでの待ち時間。 */
         private const val ERROR_RESTART_DELAY_MS = 500L
 
+        /** 無音エラー後に次のセッションを始めるまでの待ち時間。ビープの連打を避けるため長めに取る。 */
+        private const val SILENCE_RESTART_DELAY_MS = 1500L
+
         /** 一時的エラーの連続許容回数。これを超えたら回復不能として通知する。 */
         private const val MAX_CONSECUTIVE_ERRORS = 5
 
@@ -83,6 +87,8 @@ class SpeechRecognizerWrapper(
 
     private val appContext: Context = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val audioManager: AudioManager? =
+        appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
     // 長いキーワードから先に照合する（「オーバー」を「オーバ」で誤って切らないため）。
     private val endKeywords: List<String> =
@@ -104,6 +110,11 @@ class SpeechRecognizerWrapper(
     private var consecutiveErrors = 0
     private var pendingRestart: Runnable? = null
     private var pendingFinalize: Runnable? = null
+
+    /** ビープ音量を絞っている間 true。復帰用に絞る前の音量インデックスを保持する。 */
+    private var beepDucked = false
+    private var savedMusicVolume = 0
+    private var savedNotificationVolume = 0
 
     val isAvailable: Boolean
         get() = SpeechRecognizer.isRecognitionAvailable(appContext)
@@ -160,6 +171,7 @@ class SpeechRecognizerWrapper(
             val r = SpeechRecognizer.createSpeechRecognizer(appContext)
             recognizer = r
             r.setRecognitionListener(createRecognitionListener(id))
+            duckBeep()
             r.startListening(buildIntent())
         } catch (e: Exception) {
             Log.e(TAG, "startListening failed", e)
@@ -192,6 +204,8 @@ class SpeechRecognizerWrapper(
     }
 
     private fun destroyRecognizer() {
+        // どの経路で終わっても音量を絞ったままにしないための保険。
+        restoreBeep()
         val r = recognizer ?: return
         recognizer = null
         // stopListening() は「ここまでの結果を返せ」という意味で、破棄直前に呼ぶと
@@ -205,6 +219,37 @@ class SpeechRecognizerWrapper(
             r.destroy()
         } catch (e: Exception) {
             Log.w(TAG, "destroy failed", e)
+        }
+    }
+
+    // 認識の開始・終了ビープは認識サービス側が鳴らす音で、公式のオフスイッチは
+    // 存在しない。そのため、ビープが鳴る短い区間だけ対象ストリームの音量を
+    // 絞ってやり過ごす。読み上げ（TTS）も STREAM_MUSIC を使うので、読み上げが
+    // 始まる可能性のある地点では必ず元の音量に戻すこと。
+    private fun duckBeep() {
+        if (beepDucked) return
+        val am = audioManager ?: return
+        try {
+            savedMusicVolume = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            savedNotificationVolume = am.getStreamVolume(AudioManager.STREAM_NOTIFICATION)
+            // 片方の設定で例外が出ても復帰できるよう、先にフラグを立てる。
+            beepDucked = true
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
+            am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, 0, 0)
+        } catch (e: Exception) {
+            Log.w(TAG, "duck beep failed", e)
+        }
+    }
+
+    private fun restoreBeep() {
+        if (!beepDucked) return
+        beepDucked = false
+        val am = audioManager ?: return
+        try {
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, savedMusicVolume, 0)
+            am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, savedNotificationVolume, 0)
+        } catch (e: Exception) {
+            Log.w(TAG, "restore beep failed", e)
         }
     }
 
@@ -236,15 +281,25 @@ class SpeechRecognizerWrapper(
         /** 破棄済みセッションからの遅延コールバックかどうか。 */
         private fun isStale() = id != sessionId || !isListening
 
-        override fun onReadyForSpeech(params: Bundle?) {}
+        override fun onReadyForSpeech(params: Bundle?) {
+            // 開始ビープは鳴り終わっているので音量を戻す。
+            restoreBeep()
+        }
+
         override fun onBeginningOfSpeech() {}
         override fun onRmsChanged(rmsdB: Float) {}
         override fun onBufferReceived(buffer: ByteArray?) {}
-        override fun onEndOfSpeech() {}
+
+        override fun onEndOfSpeech() {
+            // 終了ビープを拾うため、結果が返るまでの間だけ再び音量を絞る。
+            duckBeep()
+        }
+
         override fun onEvent(eventType: Int, params: Bundle?) {}
 
         override fun onError(error: Int) {
             if (isStale()) return
+            restoreBeep()
             val message = describeError(error)
             Log.w(TAG, "recognition error:$message")
             // 終話確定待ちの最中にセッションが落ちた場合は、待たずにそのまま確定する。
@@ -259,7 +314,7 @@ class SpeechRecognizerWrapper(
                 SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
                 -> {
                     commitLatestPartial()
-                    scheduleRestart(RESTART_DELAY_MS)
+                    scheduleRestart(SILENCE_RESTART_DELAY_MS)
                 }
 
                 // 権限なし・言語非対応は再試行しても直らない。
@@ -283,6 +338,7 @@ class SpeechRecognizerWrapper(
 
         override fun onResults(results: Bundle?) {
             if (isStale()) return
+            restoreBeep()
             handleFinalResult(extractBestText(results))
         }
 
