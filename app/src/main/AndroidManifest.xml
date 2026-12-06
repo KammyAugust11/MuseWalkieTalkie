@@ -10,6 +10,12 @@
         <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>
+        <!-- 音声合成エンジン（Google音声サービス等）への接続をAndroid 11以降で
+             許可するために必要。これが無いとTextToSpeechの初期化に失敗し、
+             読み上げが一切行われない -->
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
     </queries>
     <application
         android:allowBackup="true"

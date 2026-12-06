@@ -1,6 +1,8 @@
 package org.eu.ankodayo.musewalkietalkie.voice
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
@@ -15,17 +17,22 @@ import java.util.UUID
  * 本文の末尾に自動的に終話キーワード（既定で「オーバー」）を付加してから
  * 読み上げる。呼び出し側（本文そのもの）に「オーバー」を含める必要はない。
  *
- * 声質はプレースホルダ（端末標準ボイス・デフォルト設定）でよいとの要件のため、
- * 特別なVoice選択は行わず、日本語ロケールの既定ボイスを使用する。
+ * スレッドについて:
+ *   [UtteranceProgressListener] のコールバックはメインスレッドではなく
+ *   音声合成エンジン側のスレッドで呼ばれる。そのまま呼び出し側へ渡すと、
+ *   メインスレッド専用の SpeechRecognizer を別スレッドから起動してしまい
+ *   録音が始まらない。本クラスでは [Listener] の呼び出しを必ず
+ *   メインスレッドに乗せ替える。
  */
 class TextToSpeechWrapper(
-    private val context: Context,
+    context: Context,
     private val endKeyword: String = SpeechRecognizerWrapper.DEFAULT_END_KEYWORD,
 ) {
     companion object {
         private const val TAG = "TextToSpeechWrapper"
     }
 
+    /** 読み上げ結果のコールバック群。すべてメインスレッドで呼ばれる。 */
     interface Listener {
         /** 指定した本文（「オーバー」付加後）の読み上げが正常に完了したとき。 */
         fun onSpeakingFinished()
@@ -34,37 +41,83 @@ class TextToSpeechWrapper(
         fun onSpeakingError(message: String) {}
     }
 
+    private val appContext: Context = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     private var tts: TextToSpeech? = null
     private var isReady = false
+    private var initFailed = false
     private var pendingText: String? = null
     private var listener: Listener? = null
 
-    /** 初期化。[onReady] は初期化完了後（失敗時も）に呼ばれる。 */
-    fun initialize(onReady: (success: Boolean) -> Unit) {
-        tts = TextToSpeech(context) { status ->
-            isReady = status == TextToSpeech.SUCCESS
-            if (isReady) {
-                tts?.language = Locale.JAPAN
-                tts?.setOnUtteranceProgressListener(createProgressListener())
-                // 初期化完了前にspeak()が呼ばれていた場合に備える。
-                pendingText?.let { text ->
-                    pendingText = null
-                    speakInternal(text)
-                }
-            } else {
-                Log.e(TAG, "TextToSpeech initialization failed: status=$status")
-            }
-            onReady(isReady)
+    /**
+     * いま読み上げ中の発話ID。停止済み・古い発話の完了通知を無視するために使う。
+     * エンジン側スレッドからも読むため @Volatile。
+     */
+    @Volatile
+    private var currentUtteranceId: String? = null
+
+    /**
+     * 初期化。[onReady] は初期化完了後（失敗時も）にメインスレッドで呼ばれる。
+     * message は利用者に伝えるべき注意・エラーがある場合のみ非null。
+     */
+    fun initialize(onReady: (success: Boolean, message: String?) -> Unit) {
+        tts = TextToSpeech(appContext) { status ->
+            mainHandler.post { handleInitResult(status, onReady) }
         }
     }
 
+    private fun handleInitResult(status: Int, onReady: (Boolean, String?) -> Unit) {
+        val engine = tts
+        if (status != TextToSpeech.SUCCESS || engine == null) {
+            Log.e(TAG, "TextToSpeech initialization failed: status=$status")
+            isReady = false
+            initFailed = true
+            // 初期化前に依頼されていた読み上げは実行できないので、エラーとして返す
+            // （返さないと呼び出し側が「読み上げ中」のまま止まってしまう）。
+            if (pendingText != null) {
+                pendingText = null
+                listener?.onSpeakingError("音声合成が使えないため読み上げを省略しました")
+            }
+            onReady(false, "音声合成の初期化に失敗しました")
+            return
+        }
+
+        var warning: String? = null
+        val languageResult = engine.setLanguage(Locale.JAPAN)
+        if (languageResult == TextToSpeech.LANG_MISSING_DATA ||
+            languageResult == TextToSpeech.LANG_NOT_SUPPORTED
+        ) {
+            Log.w(TAG, "Japanese voice is not available: result=$languageResult")
+            warning = "日本語の読み上げ音声がありません。端末の「テキスト読み上げ」設定で日本語音声を追加してください"
+        }
+        engine.setOnUtteranceProgressListener(createProgressListener())
+        isReady = true
+
+        // 初期化完了前にspeak()が呼ばれていた場合はここで読み上げる。
+        pendingText?.let { text ->
+            pendingText = null
+            speakInternal(text)
+        }
+        onReady(true, warning)
+    }
+
     /**
-     * 本文を読み上げる。末尾には自動的に「。$endKeyword。」を付加する。
+     * 本文を読み上げる。末尾には自動的に「$endKeyword。」を付加する。
      * 初期化が完了していない場合は、完了後に自動的に読み上げを開始する。
+     * メインスレッドから呼ぶこと。
      */
     fun speak(text: String, listener: Listener) {
         this.listener = listener
         val withEndKeyword = buildSpeechText(text)
+        if (initFailed) {
+            mainHandler.post {
+                if (this.listener === listener) {
+                    listener.onSpeakingError("音声合成が使えないため読み上げを省略しました")
+                }
+            }
+            return
+        }
         if (!isReady) {
             pendingText = withEndKeyword
             return
@@ -74,13 +127,20 @@ class TextToSpeechWrapper(
 
     /** 読み上げ中であれば即時停止する（発話権の移譲は呼び出し側の責務）。 */
     fun stopSpeaking() {
+        // 停止した発話の完了通知が遅れて届いても無視されるよう、先にIDを消す。
+        currentUtteranceId = null
+        pendingText = null
         tts?.stop()
     }
 
     fun shutdown() {
+        currentUtteranceId = null
+        pendingText = null
+        listener = null
         tts?.stop()
         tts?.shutdown()
         tts = null
+        isReady = false
     }
 
     private fun buildSpeechText(body: String): String {
@@ -93,22 +153,46 @@ class TextToSpeechWrapper(
 
     private fun speakInternal(text: String) {
         val utteranceId = UUID.randomUUID().toString()
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        currentUtteranceId = utteranceId
+        val result = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        if (result != TextToSpeech.SUCCESS) {
+            Log.e(TAG, "speak() was rejected: result=$result")
+            notifyError(utteranceId, "読み上げを開始できませんでした")
+        }
+    }
+
+    /** 完了をメインスレッドで通知する。停止済み・古い発話の通知は捨てる。 */
+    private fun notifyFinished(utteranceId: String?) {
+        mainHandler.post {
+            if (utteranceId == null || utteranceId != currentUtteranceId) return@post
+            currentUtteranceId = null
+            listener?.onSpeakingFinished()
+        }
+    }
+
+    /** エラーをメインスレッドで通知する。停止済み・古い発話の通知は捨てる。 */
+    private fun notifyError(utteranceId: String?, message: String) {
+        mainHandler.post {
+            if (utteranceId == null || utteranceId != currentUtteranceId) return@post
+            currentUtteranceId = null
+            listener?.onSpeakingError(message)
+        }
     }
 
     private fun createProgressListener() = object : UtteranceProgressListener() {
         override fun onStart(utteranceId: String?) {}
+
         override fun onDone(utteranceId: String?) {
-            listener?.onSpeakingFinished()
+            notifyFinished(utteranceId)
         }
 
         @Deprecated("Deprecated in API, required override for older SDKs")
         override fun onError(utteranceId: String?) {
-            listener?.onSpeakingError("読み上げエラーが発生しました")
+            notifyError(utteranceId, "読み上げエラーが発生しました")
         }
 
         override fun onError(utteranceId: String?, errorCode: Int) {
-            listener?.onSpeakingError("読み上げエラーが発生しました (code=$errorCode)")
+            notifyError(utteranceId, "読み上げエラーが発生しました (code=$errorCode)")
         }
 
         override fun onStop(utteranceId: String?, interrupted: Boolean) {

@@ -2,7 +2,9 @@ package org.eu.ankodayo.musewalkietalkie
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -45,7 +47,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        checkAndRequestMicPermission()
+        // 会話中に画面が消灯すると音声認識が止まるため、表示中は消灯させない。
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // 音量ボタンで読み上げ（メディア音量）を調整できるようにする。
+        volumeControlStream = AudioManager.STREAM_MUSIC
+        if (savedInstanceState == null) {
+            checkAndRequestMicPermission()
+        }
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
@@ -70,12 +78,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun checkAndRequestMicPermission() {
-        val granted = ContextCompat.checkSelfPermission(
+    override fun onResume() {
+        super.onResume()
+        // 設定アプリ側で権限を変更して戻ってきた場合に備えて、毎回状態を取り直す。
+        // ここでは拒否時のエラー表示は出さない（出すのは要求ダイアログの結果のみ）。
+        controller.onMicPermissionResult(isMicPermissionGranted(), notifyIfDenied = false)
+    }
+
+    private fun isMicPermissionGranted(): Boolean =
+        ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.RECORD_AUDIO,
         ) == PackageManager.PERMISSION_GRANTED
-        if (granted) {
+
+    private fun checkAndRequestMicPermission() {
+        if (isMicPermissionGranted()) {
             controller.onMicPermissionResult(true)
         } else {
             requestMicPermission.launch(Manifest.permission.RECORD_AUDIO)

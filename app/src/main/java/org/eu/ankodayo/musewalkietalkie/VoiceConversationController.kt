@@ -9,6 +9,7 @@ import org.eu.ankodayo.musewalkietalkie.client.MockMuseConversationClient
 import org.eu.ankodayo.musewalkietalkie.client.MuseConversationClient
 import org.eu.ankodayo.musewalkietalkie.voice.SpeechRecognizerWrapper
 import org.eu.ankodayo.musewalkietalkie.voice.TextToSpeechWrapper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,9 +25,13 @@ import kotlinx.coroutines.launch
  *   IDLE --(会話開始)--> SPEAKING --(「オーバー」読了)--> LISTENING
  *   LISTENING --(「オーバー」検出 / ボタン / 60秒タイムアウト)--> SENDING
  *   SENDING --(応答受信)--> SPEAKING（ループ）
+ *   LISTENING --(無言が続いた / 回復不能なエラー)--> IDLE
  *
  * マイクのミュートは「SPEAKING/SENDING/IDLE中はSpeechRecognizerWrapperを
  * 起動しない」ことで実現し、ハードウェア的なミュートAPIには依存しない。
+ *
+ * 状態の変更はすべてメインスレッドで行う（音声認識・音声合成のラッパーが
+ * コールバックをメインスレッドに揃えて返す）。
  */
 class VoiceConversationController(
     application: Application,
@@ -36,6 +41,16 @@ class VoiceConversationController(
     companion object {
         const val RECORDING_TIME_LIMIT_MS = 60_000L
         private const val TICK_INTERVAL_MS = 200L
+
+        /**
+         * 読み上げ完了からマイクを開くまでの待ち時間。
+         * 読み上げ完了の通知はスピーカーから音が出きるより少し早く届くため、
+         * すぐにマイクを開くと自分の「オーバー」を拾って即送信してしまう。
+         */
+        private const val MIC_OPEN_DELAY_MS = 400L
+
+        /** 何も聞き取れないターンがこの回数続いたら、会話を終えて待機に戻す。 */
+        private const val MAX_EMPTY_TURNS = 2
 
         /**
          * 既定のViewModelファクトリでは (Application) のみのコンストラクタが
@@ -65,18 +80,25 @@ class VoiceConversationController(
     private val speechRecognizer = SpeechRecognizerWrapper(application)
     private val textToSpeech = TextToSpeechWrapper(application)
     private var recordingTimeoutJob: Job? = null
+    private var micOpenJob: Job? = null
+    private var emptyTurnCount = 0
 
     init {
-        textToSpeech.initialize { success ->
-            if (!success) {
-                postError("音声合成の初期化に失敗しました")
+        textToSpeech.initialize { _, message ->
+            if (message != null) {
+                postError(message)
             }
         }
     }
 
-    fun onMicPermissionResult(granted: Boolean) {
+    /**
+     * マイク権限の確認結果を受け取る。
+     * @param notifyIfDenied 拒否されていた場合にエラー表示を出すか
+     *   （画面復帰時の再確認では毎回出さないようfalseを渡す）
+     */
+    fun onMicPermissionResult(granted: Boolean, notifyIfDenied: Boolean = true) {
         _uiState.update { it.copy(isMicPermissionGranted = granted) }
-        if (!granted) {
+        if (!granted && notifyIfDenied) {
             postError("マイク権限がないため、録音を開始できません")
         }
     }
@@ -84,6 +106,7 @@ class VoiceConversationController(
     /** 画面の「会話を開始」ボタン。IDLE状態からのみ有効。 */
     fun startConversation() {
         if (_uiState.value.conversationState != ConversationState.IDLE) return
+        emptyTurnCount = 0
         val greeting = "こんにちは。Museです。ご用件をどうぞ"
         appendEntry(ConversationEntry.Speaker.ASSISTANT, greeting)
         speak(greeting)
@@ -104,29 +127,49 @@ class VoiceConversationController(
     }
 
     private fun stopSpeakingAndListen() {
+        cancelMicOpen()
         textToSpeech.stopSpeaking()
         transitionToListening()
     }
 
     // ---- SPEAKING -------------------------------------------------------
     private fun speak(text: String) {
-        _uiState.update {
-            it.copy(conversationState = ConversationState.SPEAKING, errorMessage = null)
-        }
+        cancelMicOpen()
+        // ここでerrorMessageを消さない（直前に出した「送信に失敗しました」等が
+        // 画面に表示される前に消えてしまうため）。消すのは表示後のclearError()に任せる。
+        _uiState.update { it.copy(conversationState = ConversationState.SPEAKING) }
         textToSpeech.speak(
             text,
             object : TextToSpeechWrapper.Listener {
                 override fun onSpeakingFinished() {
                     // 読み上げ本文の末尾の「オーバー」が読了した = ユーザーへの発話権移譲。
-                    transitionToListening()
+                    // スピーカーの音が消えるのを少し待ってからマイクを開く。
+                    scheduleMicOpen(MIC_OPEN_DELAY_MS)
                 }
 
                 override fun onSpeakingError(message: String) {
                     postError(message)
-                    transitionToListening()
+                    scheduleMicOpen(0L)
                 }
             },
         )
+    }
+
+    private fun scheduleMicOpen(delayMs: Long) {
+        cancelMicOpen()
+        micOpenJob = viewModelScope.launch {
+            if (delayMs > 0) delay(delayMs)
+            micOpenJob = null
+            // 待っている間に停止ボタン等で状態が変わっていたら何もしない。
+            if (_uiState.value.conversationState == ConversationState.SPEAKING) {
+                transitionToListening()
+            }
+        }
+    }
+
+    private fun cancelMicOpen() {
+        micOpenJob?.cancel()
+        micOpenJob = null
     }
 
     // ---- LISTENING --------------------------------------------------------
@@ -146,6 +189,7 @@ class VoiceConversationController(
         speechRecognizer.start(
             object : SpeechRecognizerWrapper.Listener {
                 override fun onPartialText(text: String) {
+                    if (_uiState.value.conversationState != ConversationState.LISTENING) return
                     _uiState.update { it.copy(liveRecognizedText = text) }
                 }
 
@@ -154,14 +198,21 @@ class VoiceConversationController(
                 }
 
                 override fun onError(message: String) {
+                    if (_uiState.value.conversationState != ConversationState.LISTENING) return
                     postError(message)
                     // 回復不能なエラー（権限不足など）の場合は待機状態に戻す。
-                    _uiState.update { it.copy(conversationState = ConversationState.IDLE) }
                     cancelRecordingTimeout()
+                    speechRecognizer.stop()
+                    _uiState.update {
+                        it.copy(conversationState = ConversationState.IDLE, liveRecognizedText = "")
+                    }
                 }
             },
         )
-        startRecordingTimeout()
+        // 開始時点でエラーになって待機に戻った場合は、タイマーを動かさない。
+        if (_uiState.value.conversationState == ConversationState.LISTENING) {
+            startRecordingTimeout()
+        }
     }
 
     private fun startRecordingTimeout() {
@@ -175,6 +226,8 @@ class VoiceConversationController(
             }
             // 60秒経過：逃げ道としてここまでの認識内容を強制確定して送信する。
             if (_uiState.value.conversationState == ConversationState.LISTENING) {
+                // このジョブ自身をキャンセルしないよう、先に参照を外してから確定処理へ進む。
+                recordingTimeoutJob = null
                 finalizeAndSend(speechRecognizer.currentAccumulatedText())
             }
         }
@@ -193,17 +246,23 @@ class VoiceConversationController(
         cancelRecordingTimeout()
         speechRecognizer.stop()
         val trimmed = utterance.trim()
+
+        if (trimmed.isEmpty()) {
+            handleEmptyUtterance()
+            return
+        }
+
+        emptyTurnCount = 0
         _uiState.update {
             it.copy(conversationState = ConversationState.SENDING, liveRecognizedText = "")
         }
-        if (trimmed.isNotEmpty()) {
-            appendEntry(ConversationEntry.Speaker.USER, trimmed)
-        } else {
-            appendEntry(ConversationEntry.Speaker.SYSTEM, "(発話が認識できませんでした)")
-        }
+        appendEntry(ConversationEntry.Speaker.USER, trimmed)
         viewModelScope.launch {
             val response = try {
                 client.send(trimmed)
+            } catch (e: CancellationException) {
+                // 画面終了などによる中断。エラー扱いにせずそのまま終了する。
+                throw e
             } catch (e: Exception) {
                 postError("送信に失敗しました:${e.message}")
                 "すみません、通信エラーが発生しました"
@@ -211,6 +270,29 @@ class VoiceConversationController(
             appendEntry(ConversationEntry.Speaker.ASSISTANT, response)
             speak(response)
         }
+    }
+
+    /**
+     * 何も聞き取れなかったターンの処理。
+     * 空の発話はMuseへ送らず、こちらで聞き返す。無言が続いた場合は
+     * マイクを開け続けないよう、会話を終えて待機に戻す。
+     */
+    private fun handleEmptyUtterance() {
+        emptyTurnCount += 1
+        _uiState.update { it.copy(liveRecognizedText = "") }
+        if (emptyTurnCount >= MAX_EMPTY_TURNS) {
+            emptyTurnCount = 0
+            appendEntry(
+                ConversationEntry.Speaker.SYSTEM,
+                "(発話がないため待機に戻りました。「会話を開始」で再開できます)",
+            )
+            _uiState.update { it.copy(conversationState = ConversationState.IDLE) }
+            return
+        }
+        appendEntry(ConversationEntry.Speaker.SYSTEM, "(発話が認識できませんでした)")
+        val retryPrompt = "聞き取れませんでした。もう一度お願いします"
+        appendEntry(ConversationEntry.Speaker.ASSISTANT, retryPrompt)
+        speak(retryPrompt)
     }
 
     // ---- ヘルパー ----------------------------------------------------------
@@ -229,6 +311,7 @@ class VoiceConversationController(
     override fun onCleared() {
         super.onCleared()
         cancelRecordingTimeout()
+        cancelMicOpen()
         speechRecognizer.stop()
         textToSpeech.shutdown()
     }
