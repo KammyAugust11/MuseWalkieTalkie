@@ -212,6 +212,9 @@ class VoiceConversationController(
         // ここでerrorMessageを消さない（直前に出した「送信に失敗しました」等が
         // 画面に表示される前に消えてしまうため）。消すのは表示後のclearError()に任せる。
         _uiState.update { it.copy(conversationState = ConversationState.SPEAKING) }
+        // 読み上げ前に通話経路を実測し、外れていれば開き直す
+        // （2回目以降の読み上げが音楽経路へ落ちる症状への対策）。
+        bluetoothCallAudio.reassert()
         textToSpeech.speak(
             text,
             object : TextToSpeechWrapper.Listener {
@@ -270,6 +273,9 @@ class VoiceConversationController(
                 remainingRecordingMs = RECORDING_TIME_LIMIT_MS,
             )
         }
+        // 録音開始前にも通話経路を実測し、外れていれば開き直す
+        // （読み上げ中・認識セッション終了時に経路が外れることがあるため）。
+        bluetoothCallAudio.reassert()
         speechRecognizer.start(
             object : SpeechRecognizerWrapper.Listener {
                 override fun onPartialText(text: String) {

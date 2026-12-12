@@ -39,11 +39,20 @@ class SpeechRecognizerWrapper(
         /**
          * 認識側で終話とみなす表記のゆらぎ。
          * 認識エンジンは「オーバー」を over / おーばー 等で返すことがある。
+         * 判定はかな正規化（カタカナ→ひらがな、空白・句読点除去、長音の
+         * 連続吸収）の上で行うため、ここには正規化後の形で効く候補を並べる。
+         * 「おば」単独は「叔母」等との誤検知を避けるため入れない。
          */
-        val DEFAULT_END_KEYWORDS = listOf("オーバー", "オーバ", "おーばー", "おーば", "over")
+        val DEFAULT_END_KEYWORDS = listOf(
+            "おーばー", "おーば", "おうばー", "おうば",
+            "おーぶあー", "おーぶあ", // オーヴァー（ヴ→ゔ、ァ→ぁ の正規化後）
+            "おーゔぁー", "おーゔぁ",
+            "おばー",
+            "over",
+        )
 
-        /** 認識結果の末尾に付くことがある句読点・空白（終話判定の前に取り除く）。 */
-        private const val TRAILING_CHARS = "。、．，.,!?！？ 　"
+        /** 正規化で取り除く句読点・空白。 */
+        private const val IGNORED_CHARS = "。、．，.,!?！？・… 　\t"
 
         /** 正常終了（無音区切り）後に次のセッションを始めるまでの待ち時間。 */
         private const val RESTART_DELAY_MS = 150L
@@ -90,9 +99,13 @@ class SpeechRecognizerWrapper(
     private val audioManager: AudioManager? =
         appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
-    // 長いキーワードから先に照合する（「オーバー」を「オーバ」で誤って切らないため）。
+    // 長いキーワードから先に照合する（「おーばー」を「おーば」で誤って切らないため）。
+    // 候補も認識テキストと同じ正規化を通してから持つ。
     private val endKeywords: List<String> =
-        endKeywords.filter { it.isNotEmpty() }.sortedByDescending { it.length }
+        endKeywords.map { normalizeForKeyword(it).text }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .sortedByDescending { it.length }
 
     private var recognizer: SpeechRecognizer? = null
     private var listener: Listener? = null
@@ -185,7 +198,8 @@ class SpeechRecognizerWrapper(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ja-JP")
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            // 第1候補が「オーバー」を含まなくても、後続候補で拾えるよう複数取る。
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             // 端末標準の無音タイムアウトの延長を試みる（OEM/OS差分で無視されることも
             // あるため、根本対策は「オーバー」無しで終わった場合の自動再開で担保する）。
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 4000)
@@ -341,22 +355,32 @@ class SpeechRecognizerWrapper(
         override fun onResults(results: Bundle?) {
             if (isStale()) return
             restoreBeep()
-            handleFinalResult(extractBestText(results))
+            handleFinalResult(extractTexts(results))
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
             if (isStale()) return
-            handlePartialResult(extractBestText(partialResults))
+            handlePartialResult(extractTexts(partialResults))
         }
     }
 
-    /** 途中結果の処理。UIへ通知し、末尾が「オーバー」なら少し待ってから確定する。 */
-    private fun handlePartialResult(text: String) {
+    /**
+     * 途中結果の処理。UIへ通知し、末尾が「オーバー」なら少し待ってから確定する。
+     * 認識候補は全件走査し、どれかが終話キーワードで終わっていればそれを採用する
+     * （表示・積み上げには通常どおり第1候補を使う）。
+     */
+    private fun handlePartialResult(candidates: List<String>) {
+        val text = candidates.firstOrNull().orEmpty()
         if (text.isEmpty()) return
         consecutiveErrors = 0
-        latestPartial = text
         cancelPendingFinalize()
-        val before = splitAtEndKeyword(text)
+        val matched = candidates.firstNotNullOfOrNull { candidate ->
+            splitAtEndKeyword(candidate)?.let { candidate to it }
+        }
+        // 終話候補があれば、その候補を最新途中結果として保持する
+        // （確定待ち中にエラーで落ちた場合の確定処理がこれを使う）。
+        latestPartial = matched?.first ?: text
+        val before = matched?.second
         if (before == null) {
             listener?.onPartialText(accumulatedText.toString() + text)
             return
@@ -372,14 +396,17 @@ class SpeechRecognizerWrapper(
     }
 
     /** セッション終了時の確定結果の処理。「オーバー」で終わっていれば確定、でなければ聞き続ける。 */
-    private fun handleFinalResult(text: String) {
+    private fun handleFinalResult(candidates: List<String>) {
         cancelPendingFinalize()
         // 確定結果が空で返る端末があるため、その場合は直前の途中結果を採用する。
-        val effective = text.ifEmpty { latestPartial }
+        val effectiveCandidates =
+            candidates.filter { it.isNotEmpty() }.ifEmpty { listOf(latestPartial) }
         latestPartial = ""
+        val effective = effectiveCandidates.firstOrNull().orEmpty()
         if (effective.isNotEmpty()) {
             consecutiveErrors = 0
-            val before = splitAtEndKeyword(effective)
+            // 全候補を走査し、どれかが終話キーワードで終わっていれば確定する。
+            val before = effectiveCandidates.firstNotNullOfOrNull { splitAtEndKeyword(it) }
             if (before != null) {
                 finalizeUtterance(before)
                 return
@@ -411,22 +438,61 @@ class SpeechRecognizerWrapper(
     /**
      * テキストの末尾が終話キーワードで終わっていれば、キーワードより前の部分を返す。
      * 終わっていなければ null。文の途中の「オーバー」（例:「オーバーヒートした」）は
-     * 終話とみなさない。
+     * 終話とみなさない。照合は正規化後の文字列で行い、返す「前部分」は
+     * 元テキストから切り出す（正規化で文字が消えても位置がずれないよう対応表を持つ）。
      */
     private fun splitAtEndKeyword(text: String): String? {
-        val stripped = text.trimEnd { it in TRAILING_CHARS }
+        val normalized = normalizeForKeyword(text)
         for (keyword in endKeywords) {
-            val start = stripped.length - keyword.length
-            if (start >= 0 && stripped.regionMatches(start, keyword, 0, keyword.length, ignoreCase = true)) {
-                return stripped.substring(0, start).trim()
+            if (!normalized.text.endsWith(keyword)) continue
+            val keywordStartInNormalized = normalized.text.length - keyword.length
+            val originalStart = if (keywordStartInNormalized == 0) {
+                0
+            } else {
+                normalized.originalEndIndices[keywordStartInNormalized - 1]
             }
+            return text.substring(0, originalStart)
+                .trimEnd { it in IGNORED_CHARS }
+                .trim()
         }
         return null
     }
 
-    private fun extractBestText(bundle: Bundle?): String {
+    /** 正規化結果。[originalEndIndices] は正規化後の各文字に対応する元テキストの終端位置。 */
+    private class NormalizedText(val text: String, val originalEndIndices: List<Int>)
+
+    /**
+     * 終話判定用の正規化:
+     *  - カタカナ→ひらがな（オーバー→おーばー、オーヴァー→おーゔぁー）
+     *  - 空白・句読点の除去（「オーバー 。」「おー ばー」等を吸収）
+     *  - 長音「ー」の連続を1つに（オーバーー→おーばー）
+     *  - 英字は小文字化（Over→over）
+     */
+    private fun normalizeForKeyword(text: String): NormalizedText {
+        val builder = StringBuilder()
+        val endIndices = mutableListOf<Int>()
+        for ((index, rawChar) in text.withIndex()) {
+            if (rawChar in IGNORED_CHARS) continue
+            var ch = rawChar
+            if (ch in 'ァ'..'ヶ') {
+                ch = (ch.code - 0x60).toChar()
+            }
+            ch = ch.lowercaseChar()
+            if (ch == 'ー' && builder.isNotEmpty() && builder.last() == 'ー') {
+                // 連続する長音は吸収する。対応表の終端だけ進めておく。
+                endIndices[endIndices.lastIndex] = index + 1
+                continue
+            }
+            builder.append(ch)
+            endIndices.add(index + 1)
+        }
+        return NormalizedText(builder.toString(), endIndices)
+    }
+
+    /** 認識候補を全件返す（第1候補が最有力）。 */
+    private fun extractTexts(bundle: Bundle?): List<String> {
         val matches = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-        return matches?.firstOrNull()?.trim().orEmpty()
+        return matches?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
     }
 
     private fun isOnMainThread() = Looper.myLooper() == Looper.getMainLooper()

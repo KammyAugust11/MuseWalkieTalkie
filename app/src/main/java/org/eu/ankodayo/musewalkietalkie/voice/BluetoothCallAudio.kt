@@ -30,26 +30,77 @@ class BluetoothCallAudio(context: Context) {
     private val audioManager: AudioManager? =
         appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
-    /** SCOルーティングを有効化済みかどうか。 */
+    /** SCOルーティングを有効化済みかどうか（実測で外れたら false に戻す）。 */
     private var isRouting = false
+
+    /**
+     * 会話セッション中ずっと通話経路を保持したいかどうか。
+     * [start] で true、[stop] で false。ターンごとに閉じることはせず、
+     * 経路が外れていたら [reassert] で開き直す。
+     */
+    private var wantsRouting = false
+
+    /**
+     * 通信デバイス変更リスナー（API 31以降のみ生成）。
+     * 型を直接書くと古い端末でクラス解決に触れるため Any で保持し、
+     * API 31以降の分岐内でのみキャストする。
+     */
+    private var deviceChangedListener: Any? = null
 
     /**
      * Bluetooth SCOデバイスがあれば、音声ルーティングをそちらへ切り替える。
      * デバイスが無い・権限が無い・失敗した場合は何もせず、従来動作のままになる。
      */
     fun start() {
-        if (isRouting) return
+        wantsRouting = true
+        reassert()
+    }
+
+    /**
+     * 通話経路を実測し、外れていれば再設定する。
+     *
+     * 認識セッションの終了などをきっかけに、システム側が通信デバイスや
+     * MODE_IN_COMMUNICATION を外すことがある（実機で2回目以降の読み上げが
+     * Bluetoothオーディオ＝音楽経路へ落ちる症状を確認）。「一度設定したから
+     * ずっと通話経路のはず」という思い込みをやめ、読み上げ前・録音開始前に
+     * 毎ターンここで実測して、必要なら開き直す。
+     * 会話セッション外（[start] 前・[stop] 後）では何もしない。
+     */
+    @Suppress("DEPRECATION") // API 30以下向け分岐で旧SCO APIを参照するため
+    fun reassert() {
+        if (!wantsRouting) return
         val am = audioManager ?: return
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val current = am.communicationDevice
+                if (isRouting &&
+                    current?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO &&
+                    am.mode == AudioManager.MODE_IN_COMMUNICATION
+                ) {
+                    return // 実測でも通話経路のまま。何もしない。
+                }
+                if (isRouting) {
+                    Log.w(
+                        TAG,
+                        "call route lost (device=${current?.type}, mode=${am.mode}); re-applying",
+                    )
+                }
+                isRouting = false
                 startModern(am)
             } else {
+                if (isRouting &&
+                    am.mode == AudioManager.MODE_IN_COMMUNICATION &&
+                    am.isBluetoothScoOn
+                ) {
+                    return
+                }
+                isRouting = false
                 startLegacy(am)
             }
         } catch (e: Exception) {
             // BLUETOOTH_CONNECT未許可（SecurityException）など。
             // 途中まで変えた可能性のあるモードを戻し、従来動作にフォールバックする。
-            Log.w(TAG, "failed to start Bluetooth call audio", e)
+            Log.w(TAG, "failed to apply Bluetooth call audio", e)
             if (!isRouting) {
                 try {
                     am.mode = AudioManager.MODE_NORMAL
@@ -62,11 +113,14 @@ class BluetoothCallAudio(context: Context) {
 
     /** ルーティングを解除し、音声モードを通常へ戻す。未開始なら何もしない。 */
     fun stop() {
-        if (!isRouting) return
+        if (!wantsRouting && !isRouting) return
+        // 先に意図を落とす（解除に伴うデバイス変更通知で再適用しないため）。
+        wantsRouting = false
         isRouting = false
         val am = audioManager ?: return
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                unregisterDeviceChangedListener(am)
                 am.clearCommunicationDevice()
             } else {
                 stopLegacy(am)
@@ -77,6 +131,35 @@ class BluetoothCallAudio(context: Context) {
         }
     }
 
+    // API 31以降: 通信デバイスがSCO以外へ変わったら「経路喪失」として記録する。
+    // ここで即座に開き直すと、システムやカーナビ側の都合と競合して
+    // 付け外しのループになりかねないため、再適用は次のターンの
+    // reassert()（読み上げ前・録音開始前）に任せる。
+    private fun registerDeviceChangedListener(am: AudioManager) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        if (deviceChangedListener != null) return
+        val listener = AudioManager.OnCommunicationDeviceChangedListener { device ->
+            if (wantsRouting &&
+                device?.type != AudioDeviceInfo.TYPE_BLUETOOTH_SCO &&
+                isRouting
+            ) {
+                Log.w(TAG, "communication device changed away from SCO: ${device?.type}")
+                isRouting = false
+            }
+        }
+        deviceChangedListener = listener
+        am.addOnCommunicationDeviceChangedListener(appContext.mainExecutor, listener)
+    }
+
+    private fun unregisterDeviceChangedListener(am: AudioManager) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val listener =
+            deviceChangedListener as? AudioManager.OnCommunicationDeviceChangedListener
+                ?: return
+        deviceChangedListener = null
+        am.removeOnCommunicationDeviceChangedListener(listener)
+    }
+
     // API 31以降: 通信デバイス一覧からSCOデバイスを探して指定する。
     // BLUETOOTH_CONNECT未許可だと一覧取得でSecurityExceptionになるため、
     // 呼び出し側のcatchでフォールバックする前提でここでは捕まえない。
@@ -84,6 +167,7 @@ class BluetoothCallAudio(context: Context) {
         val scoDevice = am.availableCommunicationDevices.firstOrNull {
             it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
         } ?: return // ヘッドセット未接続なら、モード変更も含め何もしない。
+        registerDeviceChangedListener(am)
         am.mode = AudioManager.MODE_IN_COMMUNICATION
         if (am.setCommunicationDevice(scoDevice)) {
             isRouting = true
