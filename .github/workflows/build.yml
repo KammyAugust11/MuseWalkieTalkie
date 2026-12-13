@@ -26,6 +26,27 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      - name: Restore fixed signing keystore (if secrets are registered)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/musewalkietalkie.p12"
+            {
+              echo "KEYSTORE_PATH=$RUNNER_TEMP/musewalkietalkie.p12"
+              echo "KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD"
+              echo "KEY_ALIAS=$ANDROID_KEY_ALIAS"
+              echo "KEY_PASSWORD=$ANDROID_KEY_PASSWORD"
+            } >> "$GITHUB_ENV"
+            echo "Fixed signing key restored; APK will be signed with the fixed key."
+          else
+            echo "Signing secrets not registered yet; falling back to default debug signing."
+          fi
+
       - name: Build debug APK
         shell: bash
         run: |
