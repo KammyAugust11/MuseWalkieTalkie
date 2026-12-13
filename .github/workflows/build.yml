@@ -35,7 +35,7 @@ jobs:
         shell: bash
         run: |
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/musewalkietalkie.p12"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -di > "$RUNNER_TEMP/musewalkietalkie.p12"
             {
               echo "KEYSTORE_PATH=$RUNNER_TEMP/musewalkietalkie.p12"
               echo "KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD"
