@@ -17,7 +17,8 @@ import java.util.Locale
  * どのスレッドから呼んでもよい。
  */
 object DiagnosticLog {
-    private const val MAX_ENTRIES = 200
+    // 通話経路・認識の記録を増やしたため、1回の走行ぶんが収まるよう多めに持つ。
+    private const val MAX_ENTRIES = 600
 
     private val _entries = MutableStateFlow<List<String>>(emptyList())
     val entries: StateFlow<List<String>> = _entries.asStateFlow()

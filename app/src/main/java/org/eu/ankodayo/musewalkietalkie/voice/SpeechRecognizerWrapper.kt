@@ -3,9 +3,11 @@ package org.eu.ankodayo.musewalkietalkie.voice
 import android.content.Context
 import android.content.Intent
 import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -22,6 +24,12 @@ import org.eu.ankodayo.musewalkietalkie.DiagnosticLog
  * しまうため、「オーバー」無しで終了した場合は認識セッションを作り直して
  * 聞き続ける。呼び出し側からは「オーバーが来るまで連続して聞いている」ように見える。
  *
+ * 標準の認識でできないこと（知っておくべき限界）:
+ *   - 聞き始める前の音をさかのぼって渡すこと（プリロール）はできない。
+ *     マイクは認識サービス側が開くため、準備完了より前の発話は必ず欠ける。
+ *   - セッションを作り直す合間は聞いていない。この時間は診断ログの
+ *     deafMs として計測している。
+ *
  * スレッドについて:
  *   [SpeechRecognizer] はメインスレッドからしか操作できない。本クラスの
  *   公開メソッドは、別スレッドから呼ばれた場合でも内部でメインスレッドに
@@ -29,31 +37,20 @@ import org.eu.ankodayo.musewalkietalkie.DiagnosticLog
  */
 class SpeechRecognizerWrapper(
     context: Context,
-    endKeywords: List<String> = DEFAULT_END_KEYWORDS,
-) {
+    private val settings: VoiceSettings,
+    endKeywords: List<String> = EndKeywordMatcher.DEFAULT_END_KEYWORDS,
+) : SpeechEngine {
     companion object {
         private const val TAG = "SpeechRecognizerWrapper"
 
         /** 読み上げ側（TextToSpeechWrapper）が末尾に付ける終話キーワード。 */
-        const val DEFAULT_END_KEYWORD = "オーバー"
+        const val DEFAULT_END_KEYWORD = EndKeywordMatcher.DEFAULT_END_KEYWORD
 
         /**
-         * 認識側で終話とみなす表記のゆらぎ。
-         * 認識エンジンは「オーバー」を over / おーばー 等で返すことがある。
-         * 判定はかな正規化（カタカナ→ひらがな、空白・句読点除去、長音の
-         * 連続吸収）の上で行うため、ここには正規化後の形で効く候補を並べる。
-         * 「おば」単独は「叔母」等との誤検知を避けるため入れない。
+         * 認識サービスへ優先語として渡す語（Android 13以降、設定でオン・オフ）。
+         * 制御語と呼び名だけに絞る。
          */
-        val DEFAULT_END_KEYWORDS = listOf(
-            "おーばー", "おーば", "おうばー", "おうば",
-            "おーぶあー", "おーぶあ", // オーヴァー（ヴ→ゔ、ァ→ぁ の正規化後）
-            "おーゔぁー", "おーゔぁ",
-            "おばー",
-            "over",
-        )
-
-        /** 正規化で取り除く句読点・空白。 */
-        private const val IGNORED_CHARS = "。、．，.,!?！？・… 　\t"
+        private val BIASING_STRINGS = listOf("オーバー", "あんこ")
 
         /** 正常終了（無音区切り）後に次のセッションを始めるまでの待ち時間。 */
         private const val RESTART_DELAY_MS = 150L
@@ -61,8 +58,22 @@ class SpeechRecognizerWrapper(
         /** エラー後に次のセッションを始めるまでの待ち時間。 */
         private const val ERROR_RESTART_DELAY_MS = 500L
 
-        /** 無音エラー後に次のセッションを始めるまでの待ち時間。ビープの連打を避けるため長めに取る。 */
+        /**
+         * 始めてすぐ「何も拾えなかった」で落ちた場合に、次のセッションを始めるまでの
+         * 待ち時間。認識サービスが不調のときに開始と失敗を高速で繰り返さないよう
+         * 長めに取る。
+         */
         private const val SILENCE_RESTART_DELAY_MS = 1500L
+
+        /**
+         * しばらく聞いたうえで無音のまま終わった場合（利用者が考えている間など）に、
+         * 次のセッションを始めるまでの待ち時間。ここを長くすると、話し始めた
+         * 出だしが「聞いていない時間」に入って欠けるため短くする。
+         */
+        private const val QUICK_SILENCE_RESTART_DELAY_MS = 300L
+
+        /** これより短く終わったセッションは「始めてすぐ落ちた」とみなす。 */
+        private const val SHORT_SESSION_MS = 2000L
 
         /** 一時的エラーの連続許容回数。これを超えたら回復不能として通知する。 */
         private const val MAX_CONSECUTIVE_ERRORS = 5
@@ -80,36 +91,16 @@ class SpeechRecognizerWrapper(
         private const val ERROR_LANGUAGE_UNAVAILABLE = 13
     }
 
-    /** 認識結果のコールバック群。すべてメインスレッドで呼ばれる。 */
-    interface Listener {
-        /** 認識中の途中テキストが更新されたとき（UI表示用、終話判定前）。 */
-        fun onPartialText(text: String) {}
-
-        /**
-         * 終話キーワードを検出し、発話が確定したとき。
-         * @param finalUtterance 終話キーワードより前の確定テキスト（キーワード自体は含まない）
-         */
-        fun onUtteranceFinalized(finalUtterance: String)
-
-        /** 回復不能なエラーが発生し、リスニングを継続できないとき。 */
-        fun onError(message: String) {}
-    }
-
     private val appContext: Context = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private val audioManager: AudioManager? =
         appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
-    // 長いキーワードから先に照合する（「おーばー」を「おーば」で誤って切らないため）。
-    // 候補も認識テキストと同じ正規化を通してから持つ。
-    private val endKeywords: List<String> =
-        endKeywords.map { normalizeForKeyword(it).text }
-            .filter { it.isNotEmpty() }
-            .distinct()
-            .sortedByDescending { it.length }
+    /** 終話キーワード（「オーバー」）の判定。 */
+    private val keywordMatcher = EndKeywordMatcher(endKeywords)
 
     private var recognizer: SpeechRecognizer? = null
-    private var listener: Listener? = null
+    private var listener: SpeechEngine.Listener? = null
 
     /** 終了済みセッションで確定したテキストの積み上げ。 */
     private val accumulatedText = StringBuilder()
@@ -123,8 +114,27 @@ class SpeechRecognizerWrapper(
     private var sessionId = 0
     private var consecutiveErrors = 0
 
-    /** 自動再リスニングの回数（診断ログ用）。start() でリセットする。 */
+    /** 自動再リスニングの回数。start() でリセットする。 */
     private var restartCount = 0
+
+    // ---- 計測（ターンごと。start() でリセットする）--------------------------
+    /** start() が呼ばれた時刻。 */
+    private var turnStartedAtMs = 0L
+
+    /** 現在のセッションで startListening を呼んだ時刻。 */
+    private var sessionStartedAtMs = 0L
+
+    /** 直前のセッションが終わった時刻（次の準備完了までが「聞いていない時間」）。0 は該当なし。 */
+    private var lastSessionEndedAtMs = 0L
+
+    /** 開始要求から最初の準備完了までの時間。未計測は -1。 */
+    private var firstReadyLatencyMs = -1L
+
+    /** ターン中にマイクが聞いていなかった時間の合計（セッションの作り直しの合間）。 */
+    private var deafMs = 0L
+
+    /** ターン中に発生した認識エラーの番号（発生順）。 */
+    private val errorCodes = mutableListOf<Int>()
 
     /** 途中結果ログの間引き用（最後に記録した時刻）。 */
     private var lastPartialLogAtMs = 0L
@@ -136,11 +146,13 @@ class SpeechRecognizerWrapper(
     private var savedMusicVolume = 0
     private var savedNotificationVolume = 0
 
-    val isAvailable: Boolean
+    override val engineName: String = "android-standard"
+
+    override val isAvailable: Boolean
         get() = SpeechRecognizer.isRecognitionAvailable(appContext)
 
     /** 録音・認識を開始する。すでに開始済みなら何もしない。 */
-    fun start(listener: Listener) {
+    override fun start(listener: SpeechEngine.Listener) {
         if (!isOnMainThread()) {
             mainHandler.post { start(listener) }
             return
@@ -149,12 +161,18 @@ class SpeechRecognizerWrapper(
             DiagnosticLog.add("ASR", "start ignored (already listening)")
             return
         }
-        DiagnosticLog.add("ASR", "start")
+        DiagnosticLog.add("ASR", "start engine=$engineName")
         this.listener = listener
         accumulatedText.setLength(0)
         latestPartial = ""
         consecutiveErrors = 0
         restartCount = 0
+        turnStartedAtMs = SystemClock.elapsedRealtime()
+        sessionStartedAtMs = turnStartedAtMs
+        lastSessionEndedAtMs = 0L
+        firstReadyLatencyMs = -1L
+        deafMs = 0L
+        errorCodes.clear()
         if (!isAvailable) {
             listener.onError("この端末では音声認識が利用できません")
             return
@@ -164,7 +182,7 @@ class SpeechRecognizerWrapper(
     }
 
     /** 外部（60秒タイムアウト、手動ボタン、画面終了）から止める。 */
-    fun stop() {
+    override fun stop() {
         if (!isOnMainThread()) {
             mainHandler.post { stop() }
             return
@@ -181,10 +199,18 @@ class SpeechRecognizerWrapper(
      * （手動送信・60秒自動送信で、話している最中の内容が欠落しないようにするため）。
      * 末尾の終話キーワードは取り除く。
      */
-    fun currentAccumulatedText(): String {
+    override fun currentAccumulatedText(): String {
         val combined = accumulatedText.toString() + latestPartial
-        return splitAtEndKeyword(combined) ?: combined.trim()
+        return keywordMatcher.splitAtEndKeyword(combined) ?: combined.trim()
     }
+
+    override fun turnStats(): SpeechEngine.TurnStats =
+        SpeechEngine.TurnStats(
+            restarts = restartCount,
+            firstReadyLatencyMs = firstReadyLatencyMs,
+            deafMs = deafMs,
+            errorCodes = errorCodes.toList(),
+        )
 
     // ---- セッション管理 ----------------------------------------------------
 
@@ -193,13 +219,15 @@ class SpeechRecognizerWrapper(
         destroyRecognizer()
         latestPartial = ""
         val id = ++sessionId
-        DiagnosticLog.add("ASR", "beginSession #$id restarts=$restartCount")
+        val useBiasing = shouldUseBiasing()
+        DiagnosticLog.add("ASR", "beginSession #$id restarts=$restartCount biasing=$useBiasing")
         try {
             val r = SpeechRecognizer.createSpeechRecognizer(appContext)
             recognizer = r
             r.setRecognitionListener(createRecognitionListener(id))
             duckBeep()
-            r.startListening(buildIntent())
+            sessionStartedAtMs = SystemClock.elapsedRealtime()
+            r.startListening(buildIntent(useBiasing))
         } catch (e: Exception) {
             Log.e(TAG, "startListening failed", e)
             DiagnosticLog.add("ASR", "startListening failed: ${e.javaClass.simpleName}: ${e.message}")
@@ -207,7 +235,11 @@ class SpeechRecognizerWrapper(
         }
     }
 
-    private fun buildIntent(): Intent =
+    /** 語彙バイアスを渡すかどうか（Android 13以降で、設定がオンのときだけ）。 */
+    private fun shouldUseBiasing(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && settings.useBiasingStrings
+
+    private fun buildIntent(useBiasing: Boolean): Intent =
         Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ja-JP")
@@ -220,6 +252,14 @@ class SpeechRecognizerWrapper(
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 4000)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 4000)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1000)
+            // 「オーバー」「あんこ」を優先語として渡す。効くかどうかは認識サービス次第
+            // （対応していないサービスは単に無視する）。
+            if (useBiasing) {
+                putStringArrayListExtra(
+                    RecognizerIntent.EXTRA_BIASING_STRINGS,
+                    ArrayList(BIASING_STRINGS),
+                )
+            }
         }
 
     private fun scheduleRestart(delayMs: Long) {
@@ -316,14 +356,35 @@ class SpeechRecognizerWrapper(
         private fun isStale() = id != sessionId || !isListening
 
         override fun onReadyForSpeech(params: Bundle?) {
-            // 頭切れ切り分け用: ここより前に話し始めると頭が欠ける可能性がある。
-            DiagnosticLog.add("ASR", "onReadyForSpeech session=#$id")
             // 開始ビープは鳴り終わっているので音量を戻す。
             restoreBeep()
+            if (isStale()) return
+            val now = SystemClock.elapsedRealtime()
+            val firstSession = firstReadyLatencyMs < 0
+            if (firstSession) {
+                firstReadyLatencyMs = now - turnStartedAtMs
+            }
+            if (lastSessionEndedAtMs != 0L) {
+                // 直前のセッション終了からここまでは、マイクが聞いていなかった。
+                deafMs += now - lastSessionEndedAtMs
+                lastSessionEndedAtMs = 0L
+            }
+            // 頭切れ切り分け用: ここより前に話し始めると頭が欠ける。
+            // startToReadyMs が、開始要求から実際に聞き始めるまでの遅れ。
+            DiagnosticLog.add(
+                "ASR",
+                "onReadyForSpeech session=#$id startToReadyMs=${now - sessionStartedAtMs} " +
+                    "first=$firstSession deafMs=$deafMs",
+            )
+            listener?.onReadyForSpeech(firstSession)
         }
 
         override fun onBeginningOfSpeech() {
-            DiagnosticLog.add("ASR", "onBeginningOfSpeech session=#$id")
+            DiagnosticLog.add(
+                "ASR",
+                "onBeginningOfSpeech session=#$id " +
+                    "sinceStartMs=${SystemClock.elapsedRealtime() - sessionStartedAtMs}",
+            )
         }
         override fun onRmsChanged(rmsdB: Float) {}
         override fun onBufferReceived(buffer: ByteArray?) {}
@@ -339,16 +400,21 @@ class SpeechRecognizerWrapper(
         override fun onError(error: Int) {
             if (isStale()) return
             restoreBeep()
+            val now = SystemClock.elapsedRealtime()
+            val sessionAgeMs = now - sessionStartedAtMs
+            lastSessionEndedAtMs = now
+            errorCodes.add(error)
             val message = describeError(error)
             Log.w(TAG, "recognition error:$message")
             DiagnosticLog.add(
                 "ASR",
-                "onError code=$error ($message) session=#$id consecutive=$consecutiveErrors " +
-                    "pendingFinalize=${pendingFinalize != null} tail=「${DiagnosticLog.tail(latestPartial)}」",
+                "onError code=$error ($message) session=#$id sessionAgeMs=$sessionAgeMs " +
+                    "consecutive=$consecutiveErrors pendingFinalize=${pendingFinalize != null} " +
+                    "tail=「${DiagnosticLog.tail(latestPartial)}」",
             )
             // 終話確定待ちの最中にセッションが落ちた場合は、待たずにそのまま確定する。
             if (pendingFinalize != null) {
-                val before = splitAtEndKeyword(latestPartial).orEmpty()
+                val before = keywordMatcher.splitAtEndKeyword(latestPartial).orEmpty()
                 finalizeUtterance(before)
                 return
             }
@@ -358,7 +424,15 @@ class SpeechRecognizerWrapper(
                 SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
                 -> {
                     commitLatestPartial()
-                    scheduleRestart(SILENCE_RESTART_DELAY_MS)
+                    // しばらく聞いたうえでの無音終了なら、すぐ聞き直す（話し始めの
+                    // 出だしを落とさないため）。始めてすぐ落ちた場合は、通話回線が
+                    // まだ無音を返している等の不調が疑われるので間隔を空ける。
+                    val delayMs = if (sessionAgeMs < SHORT_SESSION_MS) {
+                        SILENCE_RESTART_DELAY_MS
+                    } else {
+                        QUICK_SILENCE_RESTART_DELAY_MS
+                    }
+                    scheduleRestart(delayMs)
                 }
 
                 // 権限なし・言語非対応は再試行しても直らない。
@@ -383,6 +457,7 @@ class SpeechRecognizerWrapper(
         override fun onResults(results: Bundle?) {
             if (isStale()) return
             restoreBeep()
+            lastSessionEndedAtMs = SystemClock.elapsedRealtime()
             handleFinalResult(extractTexts(results))
         }
 
@@ -403,7 +478,7 @@ class SpeechRecognizerWrapper(
         consecutiveErrors = 0
         cancelPendingFinalize()
         val matched = candidates.firstNotNullOfOrNull { candidate ->
-            splitAtEndKeyword(candidate)?.let { candidate to it }
+            keywordMatcher.splitAtEndKeyword(candidate)?.let { candidate to it }
         }
         // 途中結果は頻繁に来るため、終話一致時か1秒に1回だけ記録する。
         val nowMs = System.currentTimeMillis()
@@ -438,7 +513,7 @@ class SpeechRecognizerWrapper(
         DiagnosticLog.add(
             "ASR",
             "results candidates=${candidates.size} " +
-                "over=${candidates.any { splitAtEndKeyword(it) != null }} " +
+                "over=${candidates.any { keywordMatcher.splitAtEndKeyword(it) != null }} " +
                 "tail=「${DiagnosticLog.tail(candidates.firstOrNull().orEmpty())}」",
         )
         cancelPendingFinalize()
@@ -450,7 +525,9 @@ class SpeechRecognizerWrapper(
         if (effective.isNotEmpty()) {
             consecutiveErrors = 0
             // 全候補を走査し、どれかが終話キーワードで終わっていれば確定する。
-            val before = effectiveCandidates.firstNotNullOfOrNull { splitAtEndKeyword(it) }
+            val before = effectiveCandidates.firstNotNullOfOrNull {
+                keywordMatcher.splitAtEndKeyword(it)
+            }
             if (before != null) {
                 finalizeUtterance(before)
                 return
@@ -482,60 +559,6 @@ class SpeechRecognizerWrapper(
             accumulatedText.append(latestPartial)
             latestPartial = ""
         }
-    }
-
-    /**
-     * テキストの末尾が終話キーワードで終わっていれば、キーワードより前の部分を返す。
-     * 終わっていなければ null。文の途中の「オーバー」（例:「オーバーヒートした」）は
-     * 終話とみなさない。照合は正規化後の文字列で行い、返す「前部分」は
-     * 元テキストから切り出す（正規化で文字が消えても位置がずれないよう対応表を持つ）。
-     */
-    private fun splitAtEndKeyword(text: String): String? {
-        val normalized = normalizeForKeyword(text)
-        for (keyword in endKeywords) {
-            if (!normalized.text.endsWith(keyword)) continue
-            val keywordStartInNormalized = normalized.text.length - keyword.length
-            val originalStart = if (keywordStartInNormalized == 0) {
-                0
-            } else {
-                normalized.originalEndIndices[keywordStartInNormalized - 1]
-            }
-            return text.substring(0, originalStart)
-                .trimEnd { it in IGNORED_CHARS }
-                .trim()
-        }
-        return null
-    }
-
-    /** 正規化結果。[originalEndIndices] は正規化後の各文字に対応する元テキストの終端位置。 */
-    private class NormalizedText(val text: String, val originalEndIndices: List<Int>)
-
-    /**
-     * 終話判定用の正規化:
-     *  - カタカナ→ひらがな（オーバー→おーばー、オーヴァー→おーゔぁー）
-     *  - 空白・句読点の除去（「オーバー 。」「おー ばー」等を吸収）
-     *  - 長音「ー」の連続を1つに（オーバーー→おーばー）
-     *  - 英字は小文字化（Over→over）
-     */
-    private fun normalizeForKeyword(text: String): NormalizedText {
-        val builder = StringBuilder()
-        val endIndices = mutableListOf<Int>()
-        for ((index, rawChar) in text.withIndex()) {
-            if (rawChar in IGNORED_CHARS) continue
-            var ch = rawChar
-            if (ch in 'ァ'..'ヶ') {
-                ch = (ch.code - 0x60).toChar()
-            }
-            ch = ch.lowercaseChar()
-            if (ch == 'ー' && builder.isNotEmpty() && builder.last() == 'ー') {
-                // 連続する長音は吸収する。対応表の終端だけ進めておく。
-                endIndices[endIndices.lastIndex] = index + 1
-                continue
-            }
-            builder.append(ch)
-            endIndices.add(index + 1)
-        }
-        return NormalizedText(builder.toString(), endIndices)
     }
 
     /** 認識候補を全件返す（第1候補が最有力）。 */

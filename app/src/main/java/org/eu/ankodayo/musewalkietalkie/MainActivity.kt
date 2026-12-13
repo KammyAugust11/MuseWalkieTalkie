@@ -123,6 +123,7 @@ class MainActivity : ComponentActivity() {
                                     when (tab) {
                                         AppTab.SETTINGS -> SettingsScreen(
                                             settings = controller.bridgeSettings,
+                                            voiceSettings = controller.voiceSettings,
                                             onUserAgentChanged = controller.museClient::applyUserAgent,
                                         )
                                         else -> ConversationScreen(

@@ -1,6 +1,7 @@
 package org.eu.ankodayo.musewalkietalkie
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -11,8 +12,11 @@ import org.eu.ankodayo.musewalkietalkie.client.MuseBridgeException
 import org.eu.ankodayo.musewalkietalkie.client.MuseConversationClient
 import org.eu.ankodayo.musewalkietalkie.client.WebViewMuseConversationClient
 import org.eu.ankodayo.musewalkietalkie.voice.BluetoothCallAudio
+import org.eu.ankodayo.musewalkietalkie.voice.CueTone
+import org.eu.ankodayo.musewalkietalkie.voice.SpeechEngine
 import org.eu.ankodayo.musewalkietalkie.voice.SpeechRecognizerWrapper
 import org.eu.ankodayo.musewalkietalkie.voice.TextToSpeechWrapper
+import org.eu.ankodayo.musewalkietalkie.voice.VoiceSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -38,8 +42,12 @@ import kotlinx.coroutines.launch
  * 実接続が失敗してもモックへ自動で切り替えることはしない（偽の返事が
  * あんこの声として読み上げられるのを防ぐため）。
  *
- * マイクのミュートは「SPEAKING/SENDING/IDLE中はSpeechRecognizerWrapperを
- * 起動しない」ことで実現し、ハードウェア的なミュートAPIには依存しない。
+ * マイクのミュートは「SPEAKING/SENDING/IDLE中は音声認識を起動しない」ことで
+ * 実現し、ハードウェア的なミュートAPIには依存しない。
+ *
+ * Bluetoothの通話回線は会話のあいだ張りっぱなしにし（[BluetoothCallAudio]）、
+ * 読み上げ・録音を始める前には、回線が実際に張られるのを少しだけ待つ
+ * （張られる前に始めると出だしが欠けるため）。
  *
  * 状態の変更はすべてメインスレッドで行う（音声認識・音声合成のラッパーが
  * コールバックをメインスレッドに揃えて返す）。
@@ -64,6 +72,18 @@ class VoiceConversationController(
 
         /** 読み上げる返事の最大文字数。超えた分は省略して画面で読んでもらう。 */
         private const val MAX_SPOKEN_CHARS = 1_200
+
+        /**
+         * 読み上げ・録音の前に、通話回線が張られるのを待つ上限。
+         * これを過ぎたら待たずに先へ進む（会話を止めないことを優先する）。
+         */
+        private const val CALL_ROUTE_WAIT_MS = BluetoothCallAudio.CONNECT_GRACE_MS
+
+        /** 通話回線の確認間隔。 */
+        private const val CALL_ROUTE_POLL_MS = 100L
+
+        /** 通話回線をあきらめたことを、次の読み上げの冒頭で伝える文言。 */
+        private const val CALL_ROUTE_NOTICE = "車との通話接続ができないため、通常の音声で続けます。"
 
         private val URL_PATTERN = Regex("https?://\\S+")
 
@@ -96,6 +116,9 @@ class VoiceConversationController(
     /** 橋渡しの設定（専用チャットのURL、セレクタ、モック切り替え）。 */
     val bridgeSettings = BridgeSettings(application)
 
+    /** 音声まわりの試験用設定（通話回線の保持、合図音、語彙バイアス）。 */
+    val voiceSettings = VoiceSettings(application)
+
     /** 実接続。WebView本体は画面側（MainActivity）が作って預ける。 */
     val museClient = WebViewMuseConversationClient(bridgeSettings)
 
@@ -105,22 +128,44 @@ class VoiceConversationController(
     private val client: MuseConversationClient
         get() = if (bridgeSettings.useMock) mockClient else museClient
 
-    private val speechRecognizer = SpeechRecognizerWrapper(application)
+    /**
+     * 音声認識エンジン。共通の窓口（[SpeechEngine]）越しに使うので、
+     * 別のエンジンを追加して比べる場合はここを差し替える。
+     */
+    private val speechRecognizer: SpeechEngine = SpeechRecognizerWrapper(application, voiceSettings)
     private val textToSpeech = TextToSpeechWrapper(application)
-    private val bluetoothCallAudio = BluetoothCallAudio(application)
+    private val bluetoothCallAudio = BluetoothCallAudio(application, voiceSettings)
+    private val cueTone = CueTone()
     private var recordingTimeoutJob: Job? = null
     private var micOpenJob: Job? = null
+    private var speakStartJob: Job? = null
     private var startJob: Job? = null
     private var emptyTurnCount = 0
 
     /** いまの読み上げが終わったら、録音に移らず待機へ戻るかどうか。 */
     private var idleAfterSpeaking = false
 
+    /** 通話回線をあきらめたことを、次の読み上げの冒頭で伝えるかどうか。 */
+    private var pendingCallRouteNotice = false
+
+    /** 録音を開始した時刻（ターンの計測用）。 */
+    private var listenStartedAtMs = 0L
+
     init {
         textToSpeech.initialize { _, message ->
             if (message != null) {
                 postError(message)
             }
+        }
+        // 通話回線を張れずに通常の経路へ戻したときは、画面に出し、
+        // 次の読み上げの冒頭でも伝える（黙って経路が変わらないようにする）。
+        bluetoothCallAudio.onGaveUp = {
+            pendingCallRouteNotice = true
+            appendEntry(
+                ConversationEntry.Speaker.SYSTEM,
+                "(車との通話接続を確立できませんでした。通常の音声経路で続けます)",
+            )
+            postError("車との通話接続を確立できません。通常の音声経路で続けます")
         }
     }
 
@@ -154,17 +199,10 @@ class VoiceConversationController(
                 return@launch
             }
             emptyTurnCount = 0
+            pendingCallRouteNotice = false
             // 会話がアクティブになる地点で、Bluetoothヘッドセットがあれば通話回線へ寄せる
             // （未接続・未許可なら何も起きず、従来動作のまま）。
-            // setCommunicationDeviceの成功はSCO接続完了を意味しないため、
-            // 通信デバイスの確定を待ってから案内を読み上げる。タイムアウトしても
-            // 会話は止めず、そのまま進む（診断ログに残る）。
-            val routeConfirmed = bluetoothCallAudio.startAndAwaitConfirmation()
-            DiagnosticLog.add("STATE", "call route confirmed=$routeConfirmed")
-            if (_uiState.value.conversationState != ConversationState.IDLE) {
-                bluetoothCallAudio.stop()
-                return@launch
-            }
+            bluetoothCallAudio.start()
             // この案内はアプリ自身の声であり、あんこの発言ではないのでシステム扱いで記録する。
             val greeting = if (bridgeSettings.useMock) {
                 "モックモードです。あんこには接続していません。ご用件をどうぞ"
@@ -185,7 +223,8 @@ class VoiceConversationController(
     fun onMainButtonPressed() {
         DiagnosticLog.add("STATE", "main button in ${_uiState.value.conversationState}")
         when (_uiState.value.conversationState) {
-            ConversationState.LISTENING -> finalizeAndSend(speechRecognizer.currentAccumulatedText())
+            ConversationState.LISTENING ->
+                finalizeAndSend(speechRecognizer.currentAccumulatedText(), "button")
             ConversationState.SPEAKING -> stopSpeakingAndListen()
             else -> Unit
         }
@@ -193,12 +232,14 @@ class VoiceConversationController(
 
     private fun stopSpeakingAndListen() {
         cancelMicOpen()
+        cancelSpeakStart()
         textToSpeech.stopSpeaking()
         if (idleAfterSpeaking) {
             // 会話終了の案内を止めた場合は、録音に移らずそのまま待機へ戻る。
             goIdle()
         } else {
-            transitionToListening()
+            // 通話回線の確認を通してからマイクを開く（待ち時間なし）。
+            scheduleMicOpen(0L)
         }
     }
 
@@ -206,9 +247,39 @@ class VoiceConversationController(
     private fun goIdle() {
         idleAfterSpeaking = false
         cancelMicOpen()
+        cancelSpeakStart()
         cancelRecordingTimeout()
         bluetoothCallAudio.stop()
         transition(ConversationState.IDLE, "goIdle") { it.copy(liveRecognizedText = "") }
+    }
+
+    /**
+     * 通話回線を実測して必要なら開き直し、実際に張られるまで少し待つ。
+     *
+     * Bluetoothの通話回線（SCO）は要求してから張られるまで1秒前後かかる。
+     * 張られる前に読み上げや録音を始めると出だしが欠けるため、
+     * 最大 [CALL_ROUTE_WAIT_MS] だけ待つ。通話回線を使わない場合
+     * （ヘッドセット未接続など）は待たずにすぐ戻る。
+     */
+    private suspend fun awaitCallRoute(purpose: String) {
+        bluetoothCallAudio.reassert()
+        if (bluetoothCallAudio.isCallRouteReady()) return
+        val startedAtMs = SystemClock.elapsedRealtime()
+        while (true) {
+            delay(CALL_ROUTE_POLL_MS)
+            val waitedMs = SystemClock.elapsedRealtime() - startedAtMs
+            if (bluetoothCallAudio.isCallRouteReady()) {
+                DiagnosticLog.add("STATE", "call route ready before $purpose after ${waitedMs}ms")
+                return
+            }
+            if (waitedMs >= CALL_ROUTE_WAIT_MS) {
+                DiagnosticLog.add(
+                    "STATE",
+                    "call route NOT ready before $purpose after ${waitedMs}ms; continuing anyway",
+                )
+                return
+            }
+        }
     }
 
     // ---- SPEAKING -------------------------------------------------------
@@ -218,43 +289,63 @@ class VoiceConversationController(
      */
     private fun speak(text: String, thenIdle: Boolean = false) {
         cancelMicOpen()
+        cancelSpeakStart()
         idleAfterSpeaking = thenIdle
         // ここでerrorMessageを消さない（直前に出した「送信に失敗しました」等が
         // 画面に表示される前に消えてしまうため）。消すのは表示後のclearError()に任せる。
         transition(ConversationState.SPEAKING, "speak len=${text.length} thenIdle=$thenIdle")
-        // 読み上げ前に通話経路を実測し、外れていれば開き直す
-        // （2回目以降の読み上げが音楽経路へ落ちる症状への対策）。
-        bluetoothCallAudio.reassert()
-        textToSpeech.speak(
-            text,
-            object : TextToSpeechWrapper.Listener {
-                override fun onSpeakingFinished() {
-                    if (thenIdle) {
-                        if (_uiState.value.conversationState == ConversationState.SPEAKING) goIdle()
-                        return
+        speakStartJob = viewModelScope.launch {
+            // 読み上げ前に通話経路を実測し、外れていれば開き直して、張られるのを待つ
+            // （回線が張られる前に読み上げ始めると、出だしが聞こえないため）。
+            awaitCallRoute("speak")
+            speakStartJob = null
+            // 待っている間に停止ボタン等で状態が変わっていたら何もしない。
+            if (_uiState.value.conversationState != ConversationState.SPEAKING) return@launch
+            val spokenText = if (pendingCallRouteNotice) {
+                pendingCallRouteNotice = false
+                CALL_ROUTE_NOTICE + text
+            } else {
+                text
+            }
+            textToSpeech.speak(
+                spokenText,
+                object : TextToSpeechWrapper.Listener {
+                    override fun onSpeakingFinished() {
+                        if (thenIdle) {
+                            if (_uiState.value.conversationState == ConversationState.SPEAKING) goIdle()
+                            return
+                        }
+                        // 読み上げ本文の末尾の「オーバー」が読了した = ユーザーへの発話権移譲。
+                        // スピーカーの音が消えるのを少し待ってからマイクを開く。
+                        scheduleMicOpen(MIC_OPEN_DELAY_MS)
                     }
-                    // 読み上げ本文の末尾の「オーバー」が読了した = ユーザーへの発話権移譲。
-                    // スピーカーの音が消えるのを少し待ってからマイクを開く。
-                    scheduleMicOpen(MIC_OPEN_DELAY_MS)
-                }
 
-                override fun onSpeakingError(message: String) {
-                    postError(message)
-                    if (thenIdle) {
-                        if (_uiState.value.conversationState == ConversationState.SPEAKING) goIdle()
-                        return
+                    override fun onSpeakingError(message: String) {
+                        postError(message)
+                        if (thenIdle) {
+                            if (_uiState.value.conversationState == ConversationState.SPEAKING) goIdle()
+                            return
+                        }
+                        scheduleMicOpen(0L)
                     }
-                    scheduleMicOpen(0L)
-                }
-            },
-            appendEndKeyword = !thenIdle,
-        )
+                },
+                appendEndKeyword = !thenIdle,
+            )
+        }
+    }
+
+    private fun cancelSpeakStart() {
+        speakStartJob?.cancel()
+        speakStartJob = null
     }
 
     private fun scheduleMicOpen(delayMs: Long) {
         cancelMicOpen()
         micOpenJob = viewModelScope.launch {
             if (delayMs > 0) delay(delayMs)
+            // 録音開始前にも通話経路を実測し、外れていれば開き直して、張られるのを待つ
+            // （回線が張られる前に録音を始めると、無音を拾って録音し直しになるため）。
+            awaitCallRoute("listen")
             micOpenJob = null
             // 待っている間に停止ボタン等で状態が変わっていたら何もしない。
             if (_uiState.value.conversationState == ConversationState.SPEAKING) {
@@ -279,18 +370,25 @@ class VoiceConversationController(
         transition(ConversationState.LISTENING, "mic open") {
             it.copy(liveRecognizedText = "", remainingRecordingMs = RECORDING_TIME_LIMIT_MS)
         }
-        // 録音開始前にも通話経路を実測し、外れていれば開き直す
-        // （読み上げ中・認識セッション終了時に経路が外れることがあるため）。
-        bluetoothCallAudio.reassert()
+        listenStartedAtMs = SystemClock.elapsedRealtime()
         speechRecognizer.start(
-            object : SpeechRecognizerWrapper.Listener {
+            object : SpeechEngine.Listener {
+                override fun onReadyForSpeech(firstSession: Boolean) {
+                    if (_uiState.value.conversationState != ConversationState.LISTENING) return
+                    // マイクが実際に聞き始めた合図。ターンの最初だけ鳴らす
+                    // （無音区切り後の自動再開では、話の途中に割り込むので鳴らさない）。
+                    if (firstSession && voiceSettings.playReadyTone) {
+                        cueTone.play()
+                    }
+                }
+
                 override fun onPartialText(text: String) {
                     if (_uiState.value.conversationState != ConversationState.LISTENING) return
                     _uiState.update { it.copy(liveRecognizedText = text) }
                 }
 
                 override fun onUtteranceFinalized(finalUtterance: String) {
-                    finalizeAndSend(finalUtterance)
+                    finalizeAndSend(finalUtterance, "over")
                 }
 
                 override fun onError(message: String) {
@@ -326,7 +424,7 @@ class VoiceConversationController(
             if (_uiState.value.conversationState == ConversationState.LISTENING) {
                 // このジョブ自身をキャンセルしないよう、先に参照を外してから確定処理へ進む。
                 recordingTimeoutJob = null
-                finalizeAndSend(speechRecognizer.currentAccumulatedText())
+                finalizeAndSend(speechRecognizer.currentAccumulatedText(), "timeout")
             }
         }
     }
@@ -337,7 +435,11 @@ class VoiceConversationController(
     }
 
     // ---- SENDING ----------------------------------------------------------
-    private fun finalizeAndSend(utterance: String) {
+    /**
+     * @param reason 確定のきっかけ（over=「オーバー」検出 / button=手動 / timeout=60秒）。
+     *   診断ログの TURN 行に残す。
+     */
+    private fun finalizeAndSend(utterance: String, reason: String) {
         if (_uiState.value.conversationState != ConversationState.LISTENING) {
             return
         }
@@ -348,6 +450,7 @@ class VoiceConversationController(
             "STATE",
             "finalizeAndSend len=${trimmed.length} tail=「${DiagnosticLog.tail(trimmed)}」",
         )
+        logTurnSummary(reason, trimmed.length)
 
         if (trimmed.isEmpty()) {
             handleEmptyUtterance()
@@ -361,6 +464,7 @@ class VoiceConversationController(
         appendEntry(ConversationEntry.Speaker.USER, trimmed)
         viewModelScope.launch {
             DiagnosticLog.add("WEB", "send start len=${trimmed.length} mock=${bridgeSettings.useMock}")
+            val sendStartedAtMs = SystemClock.elapsedRealtime()
             val response = try {
                 client.send(trimmed)
             } catch (e: CancellationException) {
@@ -380,7 +484,11 @@ class VoiceConversationController(
                 )
                 return@launch
             }
-            DiagnosticLog.add("WEB", "reply received len=${response.length}")
+            DiagnosticLog.add(
+                "WEB",
+                "reply received len=${response.length} " +
+                    "afterMs=${SystemClock.elapsedRealtime() - sendStartedAtMs}",
+            )
             if (response.isBlank()) {
                 handleBridgeFailure(
                     MuseBridgeException(MuseBridgeException.Kind.NO_REPLY, "あんこから応答がありません"),
@@ -391,6 +499,26 @@ class VoiceConversationController(
             appendEntry(ConversationEntry.Speaker.ASSISTANT, response)
             speak(toSpokenText(response))
         }
+    }
+
+    /**
+     * 1ターンぶんの計測値を診断ログに1行で残す。
+     * 認識エンジンや設定を変えて比べるときは、この TURN 行を見比べる。
+     *   listenMs      録音していた時間
+     *   firstReadyMs  録音開始の要求から、マイクが実際に聞き始めるまで（頭切れの目安）
+     *   restarts      認識を開き直した回数（録音し直しの回数）
+     *   deafMs        開き直しの合間など、聞いていなかった時間の合計
+     *   errors        発生した認識エラーの番号
+     */
+    private fun logTurnSummary(reason: String, chars: Int) {
+        val stats = speechRecognizer.turnStats()
+        DiagnosticLog.add(
+            "TURN",
+            "engine=${speechRecognizer.engineName} reason=$reason " +
+                "listenMs=${SystemClock.elapsedRealtime() - listenStartedAtMs} " +
+                "firstReadyMs=${stats.firstReadyLatencyMs} restarts=${stats.restarts} " +
+                "deafMs=${stats.deafMs} errors=${stats.errorCodes} chars=$chars",
+        )
     }
 
     /**
@@ -479,6 +607,7 @@ class VoiceConversationController(
         super.onCleared()
         cancelRecordingTimeout()
         cancelMicOpen()
+        cancelSpeakStart()
         startJob?.cancel()
         speechRecognizer.stop()
         bluetoothCallAudio.stop()

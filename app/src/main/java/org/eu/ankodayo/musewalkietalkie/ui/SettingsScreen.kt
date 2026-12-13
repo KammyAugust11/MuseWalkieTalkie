@@ -36,15 +36,18 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import org.eu.ankodayo.musewalkietalkie.DiagnosticLog
 import org.eu.ankodayo.musewalkietalkie.client.BridgeSettings
+import org.eu.ankodayo.musewalkietalkie.voice.VoiceSettings
 
 /**
- * 設定画面。Museとの橋渡しに関する設定を、アプリを作り直さずに変更できる。
+ * 設定画面。Museとの橋渡しと音声まわりの設定を、アプリを作り直さずに変更できる。
  *
+ * @param voiceSettings 音声まわりの試験用設定（切り替えは次のターンから反映される）
  * @param onUserAgentChanged ブラウザの名乗りを切り替えたときに呼ばれる（WebViewへ反映するため）
  */
 @Composable
 fun SettingsScreen(
     settings: BridgeSettings,
+    voiceSettings: VoiceSettings,
     onUserAgentChanged: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -56,6 +59,9 @@ fun SettingsScreen(
     var sendSelector by remember { mutableStateOf(settings.sendSelector) }
     var stopSelector by remember { mutableStateOf(settings.stopSelector) }
     var replySelector by remember { mutableStateOf(settings.replySelector) }
+    var keepCallRouteAlive by remember { mutableStateOf(voiceSettings.keepCallRouteAlive) }
+    var playReadyTone by remember { mutableStateOf(voiceSettings.playReadyTone) }
+    var useBiasingStrings by remember { mutableStateOf(voiceSettings.useBiasingStrings) }
 
     Column(
         modifier = modifier
@@ -134,13 +140,56 @@ fun SettingsScreen(
         Spacer(modifier = Modifier.height(24.dp))
         HorizontalDivider()
         Spacer(modifier = Modifier.height(16.dp))
+
+        Text("音声（試験用の切り替え）", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "オンとオフで挙動を比べるためのスイッチです。通常はすべてオンのままにしてください。" +
+                "切り替えは次のターンから反映されます。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        SwitchRow(
+            title = "通話回線を保持する（無音再生）",
+            description = "会話中、アプリ自身が無音を流し続けて、Bluetoothの通話回線が" +
+                "音楽経路へ落ちるのを防ぎます。",
+            checked = keepCallRouteAlive,
+            onCheckedChange = {
+                keepCallRouteAlive = it
+                voiceSettings.keepCallRouteAlive = it
+            },
+        )
+        SwitchRow(
+            title = "録音開始の合図音",
+            description = "マイクが実際に聞き始めた時点で短く鳴らします。" +
+                "鳴ってから話し始めると、出だしが欠けにくくなります。",
+            checked = playReadyTone,
+            onCheckedChange = {
+                playReadyTone = it
+                voiceSettings.playReadyTone = it
+            },
+        )
+        SwitchRow(
+            title = "「オーバー」「あんこ」を優先語として渡す",
+            description = "音声認識へ優先してほしい語を伝えます（Android 13以降）。" +
+                "効くかどうかは端末の音声認識次第です。",
+            checked = useBiasingStrings,
+            onCheckedChange = {
+                useBiasingStrings = it
+                voiceSettings.useBiasingStrings = it
+            },
+        )
+
+        Spacer(modifier = Modifier.height(24.dp))
+        HorizontalDivider()
+        Spacer(modifier = Modifier.height(16.dp))
         DiagnosticLogSection()
     }
 }
 
 /**
  * 診断ログ表示。通話経路の再接続や認識の再開がどこで起きているかを
- * 実機で確認し、コピーして共有できるようにする（直近200件、メモリ保持）。
+ * 実機で確認し、コピーして共有できるようにする（直近600件、メモリ保持）。
  */
 @Composable
 private fun DiagnosticLogSection() {
@@ -155,7 +204,8 @@ private fun DiagnosticLogSection() {
     Text("診断ログ", style = MaterialTheme.typography.titleMedium)
     Text(
         "会話中の状態遷移・Bluetooth通話経路・音声認識・読み上げ・送信の記録です。" +
-            "不安定な挙動があったら、ここをコピーして共有してください（本文の全文は入りません）。",
+            "不安定な挙動があったら、ここをコピーして共有してください（本文の全文は入りません）。" +
+            "TURN の行が1ターンごとのまとめです。",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
