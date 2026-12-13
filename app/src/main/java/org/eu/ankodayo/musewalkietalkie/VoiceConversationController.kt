@@ -156,7 +156,15 @@ class VoiceConversationController(
             emptyTurnCount = 0
             // 会話がアクティブになる地点で、Bluetoothヘッドセットがあれば通話回線へ寄せる
             // （未接続・未許可なら何も起きず、従来動作のまま）。
-            bluetoothCallAudio.start()
+            // setCommunicationDeviceの成功はSCO接続完了を意味しないため、
+            // 通信デバイスの確定を待ってから案内を読み上げる。タイムアウトしても
+            // 会話は止めず、そのまま進む（診断ログに残る）。
+            val routeConfirmed = bluetoothCallAudio.startAndAwaitConfirmation()
+            DiagnosticLog.add("STATE", "call route confirmed=$routeConfirmed")
+            if (_uiState.value.conversationState != ConversationState.IDLE) {
+                bluetoothCallAudio.stop()
+                return@launch
+            }
             // この案内はアプリ自身の声であり、あんこの発言ではないのでシステム扱いで記録する。
             val greeting = if (bridgeSettings.useMock) {
                 "モックモードです。あんこには接続していません。ご用件をどうぞ"
