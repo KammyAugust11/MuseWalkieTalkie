@@ -32,6 +32,17 @@ class EndKeywordMatcher(endKeywords: List<String> = DEFAULT_END_KEYWORDS) {
             "over",
         )
 
+        /**
+         * 「オーバー」を単独で短く言ったときに、認識が化けやすい語。
+         * 端末内認識（sherpa-onnx）は、前後の文脈が無い短い語を取り違えやすい。
+         * 文中や文末でこれらを終話とみなすと誤送信になるため、通常の判定
+         * （[splitAtEndKeyword]）には含めず、「間を置いて単独で言われた短い区間が
+         * まるごとこの語だった」場合に限って呼び出し側が使う（[isIsolatedLookalike]）。
+         */
+        val ISOLATED_LOOKALIKES = listOf(
+            "おーぷん", "おーばん", "おおば", "おば", "大葉", "大場",
+        )
+
         /** 正規化で取り除く句読点・空白。 */
         private const val IGNORED_CHARS = "。、．，.,!?！？・… 　\t"
     }
@@ -66,6 +77,15 @@ class EndKeywordMatcher(endKeywords: List<String> = DEFAULT_END_KEYWORDS) {
         }
         return null
     }
+
+    private val isolatedLookalikes: Set<String> =
+        ISOLATED_LOOKALIKES.map { normalize(it).text }.filter { it.isNotEmpty() }.toSet()
+
+    /**
+     * テキスト全体が、単独の「オーバー」が化けた語（[ISOLATED_LOOKALIKES]）かどうか。
+     * 文の一部に含まれるだけでは true にならない。
+     */
+    fun isIsolatedLookalike(text: String): Boolean = normalize(text).text in isolatedLookalikes
 
     /** 正規化結果。[originalEndIndices] は正規化後の各文字に対応する元テキストの終端位置。 */
     private class NormalizedText(val text: String, val originalEndIndices: List<Int>)

@@ -17,6 +17,20 @@ interface SpeechEngine {
     /** この端末で使えるかどうか。 */
     val isAvailable: Boolean
 
+    /**
+     * 直近に発話が確定した理由（診断ログの TURN 行に残す）。
+     * over=「オーバー」検出、silence=無音での自動確定。
+     */
+    val lastFinalizeReason: String
+        get() = "over"
+
+    /**
+     * 時間のかかる準備（モデルの読み込みなど）を先に始めておく。
+     * 準備が要らないエンジンは何もしない。呼ばなくても [start] は動く
+     * （その場合は最初の [start] が準備を待つ）。
+     */
+    fun prepare() {}
+
     /** 録音・認識を開始する。すでに開始済みなら何もしない。 */
     fun start(listener: Listener)
 

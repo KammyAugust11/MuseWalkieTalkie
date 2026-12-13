@@ -15,6 +15,24 @@ class VoiceSettings(context: Context) {
         private const val KEY_KEEP_CALL_ROUTE_ALIVE = "keep_call_route_alive"
         private const val KEY_PLAY_READY_TONE = "play_ready_tone"
         private const val KEY_USE_BIASING_STRINGS = "use_biasing_strings"
+        private const val KEY_ENGINE = "speech_engine"
+        private const val KEY_ON_DEVICE_MIC = "on_device_mic"
+        private const val KEY_ON_DEVICE_SILENCE_SEND_MS = "on_device_silence_send_ms"
+
+        /** 音声認識エンジン: Android標準。 */
+        const val ENGINE_STANDARD = "standard"
+
+        /** 音声認識エンジン: 端末内認識（sherpa-onnx）。 */
+        const val ENGINE_ON_DEVICE = "on_device"
+
+        /** マイク: 端末に任せる（Bluetoothの通話回線を使っていれば車のマイク）。 */
+        const val MIC_AUTO = "auto"
+
+        /** マイク: 本体のマイクを指定する。 */
+        const val MIC_BUILT_IN = "built_in"
+
+        /** 無音での自動送信の既定値（ミリ秒）。 */
+        const val DEFAULT_SILENCE_SEND_MS = 3000L
     }
 
     private val prefs: SharedPreferences =
@@ -44,4 +62,31 @@ class VoiceSettings(context: Context) {
     var useBiasingStrings: Boolean
         get() = prefs.getBoolean(KEY_USE_BIASING_STRINGS, true)
         set(value) = prefs.edit().putBoolean(KEY_USE_BIASING_STRINGS, value).apply()
+
+    /**
+     * 音声認識エンジン（[ENGINE_STANDARD] / [ENGINE_ON_DEVICE]）。
+     * 端末内認識を選んでも、モデルが未ダウンロードなら標準の認識で動く。
+     * 切り替えは次の「会話を開始」から反映される。
+     */
+    var engine: String
+        get() = prefs.getString(KEY_ENGINE, ENGINE_STANDARD) ?: ENGINE_STANDARD
+        set(value) = prefs.edit().putString(KEY_ENGINE, value).apply()
+
+    /**
+     * 端末内認識で使うマイク（[MIC_AUTO] / [MIC_BUILT_IN]）。
+     * 車のマイク（通話回線）は帯域が狭く、認識に不利なことがある。
+     * 本体のマイクのほうが聞き取りやすいかを比べるための切り替え。
+     * 標準の認識ではマイクを選べないため、端末内認識でだけ効く。
+     */
+    var onDeviceMic: String
+        get() = prefs.getString(KEY_ON_DEVICE_MIC, MIC_AUTO) ?: MIC_AUTO
+        set(value) = prefs.edit().putString(KEY_ON_DEVICE_MIC, value).apply()
+
+    /**
+     * 端末内認識で、話し終えてからこの時間（ミリ秒）の無音が続いたら送信する。0なら無効。
+     * 端末内認識は「オーバー」を聞き落とすことがあるため、その保険として使う。
+     */
+    var onDeviceSilenceSendMs: Long
+        get() = prefs.getLong(KEY_ON_DEVICE_SILENCE_SEND_MS, DEFAULT_SILENCE_SEND_MS)
+        set(value) = prefs.edit().putLong(KEY_ON_DEVICE_SILENCE_SEND_MS, value).apply()
 }

@@ -96,6 +96,7 @@ class MainActivity : ComponentActivity() {
                     }
                     var tab by rememberSaveable { mutableStateOf(AppTab.CONVERSATION) }
                     val uiState by controller.uiState.collectAsStateWithLifecycle()
+                    val asrModelState by controller.asrModelState.collectAsStateWithLifecycle()
 
                     // ログイン切れなど、Muse側での操作が必要になったらMuse画面へ切り替える。
                     LaunchedEffect(uiState.museTabRequest) {
@@ -124,6 +125,10 @@ class MainActivity : ComponentActivity() {
                                         AppTab.SETTINGS -> SettingsScreen(
                                             settings = controller.bridgeSettings,
                                             voiceSettings = controller.voiceSettings,
+                                            asrModelState = asrModelState,
+                                            onDownloadAsrModel = controller::downloadAsrModel,
+                                            onCancelAsrModelDownload = controller::cancelAsrModelDownload,
+                                            onDeleteAsrModel = controller::deleteAsrModel,
                                             onUserAgentChanged = controller.museClient::applyUserAgent,
                                         )
                                         else -> ConversationScreen(

@@ -10,3 +10,6 @@ app/build/
 captures/
 .externalNativeBuild/
 .cxx/
+# ビルド時に取得する外部ライブラリ（sherpa-onnx の .aar）
+app/libs/*.aar
+app/libs/*.part

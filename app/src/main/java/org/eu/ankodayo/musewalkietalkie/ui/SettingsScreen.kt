@@ -18,8 +18,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -35,6 +38,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import org.eu.ankodayo.musewalkietalkie.DiagnosticLog
+import org.eu.ankodayo.musewalkietalkie.VoiceConversationController
 import org.eu.ankodayo.musewalkietalkie.client.BridgeSettings
 import org.eu.ankodayo.musewalkietalkie.voice.VoiceSettings
 
@@ -42,12 +46,20 @@ import org.eu.ankodayo.musewalkietalkie.voice.VoiceSettings
  * 設定画面。Museとの橋渡しと音声まわりの設定を、アプリを作り直さずに変更できる。
  *
  * @param voiceSettings 音声まわりの試験用設定（切り替えは次のターンから反映される）
+ * @param asrModelState 端末内認識のモデルの導入状況
+ * @param onDownloadAsrModel モデルのダウンロード開始
+ * @param onCancelAsrModelDownload ダウンロードの中止
+ * @param onDeleteAsrModel ダウンロード済みモデルの削除
  * @param onUserAgentChanged ブラウザの名乗りを切り替えたときに呼ばれる（WebViewへ反映するため）
  */
 @Composable
 fun SettingsScreen(
     settings: BridgeSettings,
     voiceSettings: VoiceSettings,
+    asrModelState: VoiceConversationController.AsrModelState,
+    onDownloadAsrModel: () -> Unit,
+    onCancelAsrModelDownload: () -> Unit,
+    onDeleteAsrModel: () -> Unit,
     onUserAgentChanged: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -62,6 +74,9 @@ fun SettingsScreen(
     var keepCallRouteAlive by remember { mutableStateOf(voiceSettings.keepCallRouteAlive) }
     var playReadyTone by remember { mutableStateOf(voiceSettings.playReadyTone) }
     var useBiasingStrings by remember { mutableStateOf(voiceSettings.useBiasingStrings) }
+    var engine by remember { mutableStateOf(voiceSettings.engine) }
+    var onDeviceMic by remember { mutableStateOf(voiceSettings.onDeviceMic) }
+    var silenceSendMs by remember { mutableStateOf(voiceSettings.onDeviceSilenceSendMs) }
 
     Column(
         modifier = modifier
@@ -141,6 +156,88 @@ fun SettingsScreen(
         HorizontalDivider()
         Spacer(modifier = Modifier.height(16.dp))
 
+        Text("音声認識エンジン", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "切り替えは、次に「会話を開始」を押したときから反映されます。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        RadioRow(
+            title = "Android標準の音声認識",
+            description = "端末の音声認識サービスを使います。無音で区切られるたびに" +
+                "聞き直すため、合間の言葉を取りこぼすことがあります。",
+            selected = engine == VoiceSettings.ENGINE_STANDARD,
+            onSelect = {
+                engine = VoiceSettings.ENGINE_STANDARD
+                voiceSettings.engine = engine
+            },
+        )
+        RadioRow(
+            title = "端末内認識（sherpa-onnx・試験中）",
+            description = "アプリ自身が録音を続け、端末の中で認識します。合間の取りこぼしが無く、" +
+                "通信も要りません。モデルのダウンロードが必要です。",
+            selected = engine == VoiceSettings.ENGINE_ON_DEVICE,
+            onSelect = {
+                engine = VoiceSettings.ENGINE_ON_DEVICE
+                voiceSettings.engine = engine
+            },
+        )
+        AsrModelSection(
+            state = asrModelState,
+            onDownload = onDownloadAsrModel,
+            onCancel = onCancelAsrModelDownload,
+            onDelete = onDeleteAsrModel,
+        )
+        if (engine == VoiceSettings.ENGINE_ON_DEVICE) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Text("無音が続いたら送信（端末内認識のみ）", style = MaterialTheme.typography.bodyLarge)
+            Text(
+                "端末内認識は「オーバー」を聞き落とすことがあります。その保険として、" +
+                    "話し終えてからこの時間だけ無音が続いたら送信します。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                listOf(0L to "オフ", 2000L to "2秒", 3000L to "3秒", 5000L to "5秒").forEach { (ms, label) ->
+                    RadioButton(
+                        selected = silenceSendMs == ms,
+                        onClick = {
+                            silenceSendMs = ms
+                            voiceSettings.onDeviceSilenceSendMs = ms
+                        },
+                    )
+                    Text(label, style = MaterialTheme.typography.bodyMedium)
+                    Spacer(modifier = Modifier.width(4.dp))
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Text("使うマイク（端末内認識のみ）", style = MaterialTheme.typography.bodyLarge)
+            RadioRow(
+                title = "自動",
+                description = "Bluetoothの通話回線を使っているときは、車やヘッドセットのマイクになります。",
+                selected = onDeviceMic == VoiceSettings.MIC_AUTO,
+                onSelect = {
+                    onDeviceMic = VoiceSettings.MIC_AUTO
+                    voiceSettings.onDeviceMic = onDeviceMic
+                },
+            )
+            RadioRow(
+                title = "本体のマイク",
+                description = "車のマイクは音の帯域が狭く、認識に不利なことがあります。" +
+                    "スマホを手前に置いている場合は、こちらのほうが聞き取りやすいか試せます。",
+                selected = onDeviceMic == VoiceSettings.MIC_BUILT_IN,
+                onSelect = {
+                    onDeviceMic = VoiceSettings.MIC_BUILT_IN
+                    voiceSettings.onDeviceMic = onDeviceMic
+                },
+            )
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
+        HorizontalDivider()
+        Spacer(modifier = Modifier.height(16.dp))
+
         Text("音声（試験用の切り替え）", style = MaterialTheme.typography.titleMedium)
         Text(
             "オンとオフで挙動を比べるためのスイッチです。通常はすべてオンのままにしてください。" +
@@ -184,6 +281,11 @@ fun SettingsScreen(
         HorizontalDivider()
         Spacer(modifier = Modifier.height(16.dp))
         DiagnosticLogSection()
+
+        Spacer(modifier = Modifier.height(24.dp))
+        HorizontalDivider()
+        Spacer(modifier = Modifier.height(16.dp))
+        ThirdPartyNoticesSection()
     }
 }
 
@@ -250,6 +352,113 @@ private fun DiagnosticLogSection() {
             style = MaterialTheme.typography.bodySmall,
             fontFamily = FontFamily.Monospace,
         )
+    }
+}
+
+/** 端末内認識のモデルの導入状況と、ダウンロード・中止・削除のボタン。 */
+@Composable
+private fun AsrModelSection(
+    state: VoiceConversationController.AsrModelState,
+    onDownload: () -> Unit,
+    onCancel: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val totalMb = state.totalBytes / 1_000_000
+    Column(modifier = Modifier.padding(start = 12.dp, top = 4.dp)) {
+        when {
+            state.downloading -> {
+                val doneMb = state.doneBytes / 1_000_000
+                Text(
+                    "モデルをダウンロード中… ${doneMb}MB / ${totalMb}MB",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                LinearProgressIndicator(
+                    progress = {
+                        if (state.totalBytes > 0) state.doneBytes.toFloat() / state.totalBytes else 0f
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                OutlinedButton(onClick = onCancel) { Text("中止") }
+            }
+
+            state.installed -> {
+                Text("モデル：ダウンロード済み（約${totalMb}MB）", style = MaterialTheme.typography.bodyMedium)
+                OutlinedButton(onClick = onDelete) { Text("モデルを削除") }
+            }
+
+            else -> {
+                Text(
+                    "モデル：未ダウンロード（約${totalMb}MB。Wi-Fiでの取得をおすすめします）",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Button(onClick = onDownload) { Text("モデルをダウンロード") }
+            }
+        }
+        state.error?.let { message ->
+            Text(
+                "ダウンロードに失敗しました：$message",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+    }
+}
+
+/** 同梱・利用している外部ライブラリとモデルのライセンス表記（assetsから読む）。 */
+@Composable
+private fun ThirdPartyNoticesSection() {
+    val context = LocalContext.current
+    var expanded by remember { mutableStateOf(false) }
+    Text("外部ライブラリのライセンス", style = MaterialTheme.typography.titleMedium)
+    Text(
+        "端末内認識で使っている sherpa-onnx、ONNX Runtime、音声認識モデルなどの表記です。",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    OutlinedButton(onClick = { expanded = !expanded }) {
+        Text(if (expanded) "閉じる" else "表示する")
+    }
+    if (expanded) {
+        val notices = remember {
+            try {
+                context.assets.open("third_party_notices.txt").bufferedReader(Charsets.UTF_8).use { it.readText() }
+            } catch (e: Exception) {
+                "ライセンス表記を読み込めませんでした。"
+            }
+        }
+        Text(
+            notices,
+            style = MaterialTheme.typography.bodySmall,
+            fontFamily = FontFamily.Monospace,
+        )
+    }
+}
+
+/** 選択肢を1つ選ぶ行（丸いボタン＋見出し＋説明）。 */
+@Composable
+private fun RadioRow(
+    title: String,
+    description: String,
+    selected: Boolean,
+    onSelect: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(selected = selected, onClick = onSelect)
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 

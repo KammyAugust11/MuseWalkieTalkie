@@ -13,11 +13,14 @@ import org.eu.ankodayo.musewalkietalkie.client.MuseConversationClient
 import org.eu.ankodayo.musewalkietalkie.client.WebViewMuseConversationClient
 import org.eu.ankodayo.musewalkietalkie.voice.BluetoothCallAudio
 import org.eu.ankodayo.musewalkietalkie.voice.CueTone
+import org.eu.ankodayo.musewalkietalkie.voice.SherpaModelFiles
+import org.eu.ankodayo.musewalkietalkie.voice.SherpaOnnxSpeechEngine
 import org.eu.ankodayo.musewalkietalkie.voice.SpeechEngine
 import org.eu.ankodayo.musewalkietalkie.voice.SpeechRecognizerWrapper
 import org.eu.ankodayo.musewalkietalkie.voice.TextToSpeechWrapper
 import org.eu.ankodayo.musewalkietalkie.voice.VoiceSettings
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,6 +28,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 /**
  * 無線交信式・半二重音声会話の状態遷移とプロトコルロジックを一元管理するクラス。
@@ -110,6 +115,21 @@ class VoiceConversationController(
         val museTabRequest: Int = 0,
     )
 
+    /**
+     * 端末内認識のモデル（約160MB）の導入状況。設定画面に表示する。
+     * @param installed すべてのファイルが導入・検証済み
+     * @param downloading ダウンロード中
+     * @param doneBytes 取得済みのバイト数（導入済みのぶんを含む）
+     * @param error 直近のダウンロードで失敗した場合の説明
+     */
+    data class AsrModelState(
+        val installed: Boolean = false,
+        val downloading: Boolean = false,
+        val doneBytes: Long = 0L,
+        val totalBytes: Long = SherpaModelFiles.TOTAL_BYTES,
+        val error: String? = null,
+    )
+
     private val _uiState = MutableStateFlow(UiState())
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
 
@@ -129,10 +149,28 @@ class VoiceConversationController(
         get() = if (bridgeSettings.useMock) mockClient else museClient
 
     /**
-     * 音声認識エンジン。共通の窓口（[SpeechEngine]）越しに使うので、
-     * 別のエンジンを追加して比べる場合はここを差し替える。
+     * 端末内認識のモデルファイル。アプリ専用の保存領域のうち、端末のバックアップ対象に
+     * ならない場所へ置く（約160MBあり、再ダウンロードできるため）。
      */
-    private val speechRecognizer: SpeechEngine = SpeechRecognizerWrapper(application, voiceSettings)
+    private val modelFiles =
+        SherpaModelFiles(File(application.noBackupFilesDir, "asr/reazonspeech-k2-v2"))
+
+    private val _asrModelState = MutableStateFlow(AsrModelState(installed = modelFiles.isInstalled()))
+    val asrModelState: StateFlow<AsrModelState> = _asrModelState.asStateFlow()
+    private var modelDownloadJob: Job? = null
+
+    /** Android標準の音声認識。 */
+    private val standardEngine: SpeechEngine = SpeechRecognizerWrapper(application, voiceSettings)
+
+    /** 端末内で動く音声認識（sherpa-onnx）。モデルをダウンロード済みのときだけ使える。 */
+    private val onDeviceEngine = SherpaOnnxSpeechEngine(application, voiceSettings, modelFiles)
+
+    /**
+     * この会話で使う音声認識エンジン。共通の窓口（[SpeechEngine]）越しに使う。
+     * 「会話を開始」の時点で設定から決め、会話の途中では切り替えない
+     * （どちらのエンジンの結果かを、診断ログの TURN 行で比べられるようにするため）。
+     */
+    private var speechRecognizer: SpeechEngine = standardEngine
     private val textToSpeech = TextToSpeechWrapper(application)
     private val bluetoothCallAudio = BluetoothCallAudio(application, voiceSettings)
     private val cueTone = CueTone()
@@ -200,6 +238,10 @@ class VoiceConversationController(
             }
             emptyTurnCount = 0
             pendingCallRouteNotice = false
+            speechRecognizer = chooseSpeechEngine()
+            DiagnosticLog.add("STATE", "speech engine=${speechRecognizer.engineName}")
+            // モデルの読み込みなど時間のかかる準備は、案内を読み上げている間に済ませる。
+            speechRecognizer.prepare()
             // 会話がアクティブになる地点で、Bluetoothヘッドセットがあれば通話回線へ寄せる
             // （未接続・未許可なら何も起きず、従来動作のまま）。
             bluetoothCallAudio.start()
@@ -212,6 +254,76 @@ class VoiceConversationController(
             appendEntry(ConversationEntry.Speaker.SYSTEM, greeting)
             speak(greeting)
         }
+    }
+
+    /**
+     * 設定に従って、この会話で使う音声認識エンジンを決める。
+     * 端末内認識を選んでいても、モデルが未ダウンロードなどで使えない場合は
+     * 標準の認識で始め、その旨を画面に残す（黙って切り替わらないようにする）。
+     */
+    private fun chooseSpeechEngine(): SpeechEngine {
+        if (voiceSettings.engine != VoiceSettings.ENGINE_ON_DEVICE) return standardEngine
+        if (onDeviceEngine.isAvailable) return onDeviceEngine
+        appendEntry(
+            ConversationEntry.Speaker.SYSTEM,
+            "(端末内認識のモデルが未ダウンロードのため、標準の音声認識を使います)",
+        )
+        return standardEngine
+    }
+
+    // ---- 端末内認識のモデル管理（設定画面から呼ぶ）--------------------------
+
+    /** モデルをダウンロードする。すでに取得中なら何もしない。 */
+    fun downloadAsrModel() {
+        if (modelDownloadJob?.isActive == true) return
+        DiagnosticLog.add("STATE", "asr model download start")
+        _asrModelState.update { it.copy(downloading = true, error = null) }
+        modelDownloadJob = viewModelScope.launch {
+            var failure: String? = null
+            try {
+                withContext(Dispatchers.IO) {
+                    val job = coroutineContext[Job]
+                    modelFiles.download(
+                        onProgress = { done, total ->
+                            _asrModelState.update { it.copy(doneBytes = done, totalBytes = total) }
+                        },
+                        isCancelled = { job?.isActive == false },
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failure = e.message ?: "ダウンロードに失敗しました"
+            } finally {
+                // 中止された場合もここを通るので、待ちの入る処理は使わない
+                // （ファイルの有無を数個確かめるだけなので、その場で調べる）。
+                val installed = modelFiles.isInstalled()
+                DiagnosticLog.add("STATE", "asr model download end installed=$installed error=$failure")
+                _asrModelState.update {
+                    it.copy(installed = installed, downloading = false, error = failure)
+                }
+            }
+        }
+    }
+
+    /** ダウンロードを中止する（取得済みのファイルは残り、次回は続きから取得する）。 */
+    fun cancelAsrModelDownload() {
+        modelDownloadJob?.cancel()
+        modelDownloadJob = null
+        _asrModelState.update { it.copy(downloading = false) }
+    }
+
+    /** ダウンロード済みのモデルを削除する。会話中は削除しない。 */
+    fun deleteAsrModel() {
+        if (_uiState.value.conversationState != ConversationState.IDLE) {
+            postError("会話中はモデルを削除できません")
+            return
+        }
+        cancelAsrModelDownload()
+        onDeviceEngine.shutdown()
+        modelFiles.delete()
+        DiagnosticLog.add("STATE", "asr model deleted")
+        _asrModelState.update { AsrModelState(installed = false) }
     }
 
     /**
@@ -388,7 +500,8 @@ class VoiceConversationController(
                 }
 
                 override fun onUtteranceFinalized(finalUtterance: String) {
-                    finalizeAndSend(finalUtterance, "over")
+                    // 確定のきっかけ（「オーバー」検出か、無音での自動確定か）はエンジンに聞く。
+                    finalizeAndSend(finalUtterance, speechRecognizer.lastFinalizeReason)
                 }
 
                 override fun onError(message: String) {
@@ -436,7 +549,8 @@ class VoiceConversationController(
 
     // ---- SENDING ----------------------------------------------------------
     /**
-     * @param reason 確定のきっかけ（over=「オーバー」検出 / button=手動 / timeout=60秒）。
+     * @param reason 確定のきっかけ（over=「オーバー」検出 / silence=無音での自動確定 /
+     *   button=手動 / timeout=60秒）。
      *   診断ログの TURN 行に残す。
      */
     private fun finalizeAndSend(utterance: String, reason: String) {
@@ -609,7 +723,8 @@ class VoiceConversationController(
         cancelMicOpen()
         cancelSpeakStart()
         startJob?.cancel()
-        speechRecognizer.stop()
+        standardEngine.stop()
+        onDeviceEngine.shutdown()
         bluetoothCallAudio.stop()
         textToSpeech.shutdown()
     }
