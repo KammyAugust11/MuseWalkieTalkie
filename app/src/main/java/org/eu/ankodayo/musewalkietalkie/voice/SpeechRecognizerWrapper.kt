@@ -60,10 +60,23 @@ class SpeechRecognizerWrapper(
 
         /**
          * 始めてすぐ「何も拾えなかった」で落ちた場合に、次のセッションを始めるまでの
-         * 待ち時間。認識サービスが不調のときに開始と失敗を高速で繰り返さないよう
-         * 長めに取る。
+         * 待ち時間。2026-12-13の実機ログでは、約1.2秒の無音でcode=7が出たうえに
+         * ここで1500ms待つため、話し始めが「聞いていない時間」に入っていた。
+         * 無音タイムアウトの延長指定（EXTRA_SPEECH_INPUT_*）は認識サービスに
+         * 無視されている様子なので、再開を早めてdeaf時間を減らす。高速な
+         * 開始・失敗の繰り返しは、code=11側のバックオフと連続エラー上限で抑える。
          */
-        private const val SILENCE_RESTART_DELAY_MS = 1500L
+        private const val SILENCE_RESTART_DELAY_MS = 400L
+
+        /**
+         * code=11（認識サービスとの接続切断）直後の再開待ち時間の初期値と上限。
+         * 連続するたびに倍にしていく（700→1400→2800→上限）。
+         * 実機ログではcode=7の直後の再開でcode=11が即座に出る型が見えたため、
+         * 固定500msの即時再開で連続失敗しないよう段階的に空ける。
+         * 準備完了・途中結果・確定結果が来たら初期値に戻す。
+         */
+        private const val DISCONNECT_RESTART_BASE_DELAY_MS = 700L
+        private const val DISCONNECT_RESTART_MAX_DELAY_MS = 3000L
 
         /**
          * しばらく聞いたうえで無音のまま終わった場合（利用者が考えている間など）に、
@@ -113,6 +126,9 @@ class SpeechRecognizerWrapper(
     /** セッション番号。古いセッションからの遅延コールバックを無視するために使う。 */
     private var sessionId = 0
     private var consecutiveErrors = 0
+
+    /** code=11（接続切断）の連続回数。再開バックオフの段数に使う。 */
+    private var consecutiveDisconnects = 0
 
     /** 自動再リスニングの回数。start() でリセットする。 */
     private var restartCount = 0
@@ -166,6 +182,7 @@ class SpeechRecognizerWrapper(
         accumulatedText.setLength(0)
         latestPartial = ""
         consecutiveErrors = 0
+        consecutiveDisconnects = 0
         restartCount = 0
         turnStartedAtMs = SystemClock.elapsedRealtime()
         sessionStartedAtMs = turnStartedAtMs
@@ -262,9 +279,13 @@ class SpeechRecognizerWrapper(
             }
         }
 
-    private fun scheduleRestart(delayMs: Long) {
+    private fun scheduleRestart(delayMs: Long, reason: String = "") {
         restartCount += 1
-        DiagnosticLog.add("ASR", "scheduleRestart #$restartCount delayMs=$delayMs")
+        DiagnosticLog.add(
+            "ASR",
+            "scheduleRestart #$restartCount delayMs=$delayMs" +
+                (if (reason.isEmpty()) "" else " reason=$reason"),
+        )
         cancelPendingRestart()
         val task = Runnable {
             pendingRestart = null
@@ -359,6 +380,8 @@ class SpeechRecognizerWrapper(
             // 開始ビープは鳴り終わっているので音量を戻す。
             restoreBeep()
             if (isStale()) return
+            // 準備完了まで来たら接続は回復したとみなし、バックオフを戻す。
+            consecutiveDisconnects = 0
             val now = SystemClock.elapsedRealtime()
             val firstSession = firstReadyLatencyMs < 0
             if (firstSession) {
@@ -413,9 +436,16 @@ class SpeechRecognizerWrapper(
                     "tail=「${DiagnosticLog.tail(latestPartial)}」",
             )
             // 終話確定待ちの最中にセッションが落ちた場合は、待たずにそのまま確定する。
-            if (pendingFinalize != null) {
-                val before = keywordMatcher.splitAtEndKeyword(latestPartial).orEmpty()
-                finalizeUtterance(before)
+            // 確定待ちでなくても、直前の途中結果が「オーバー」で終わっていれば
+            // それを最終候補として採用して確定する（エラーで終話を取りこぼさない）。
+            val partialBeforeKeyword = keywordMatcher.splitAtEndKeyword(latestPartial)
+            if (pendingFinalize != null || partialBeforeKeyword != null) {
+                DiagnosticLog.add(
+                    "ASR",
+                    "adopted partial as final on error code=$error " +
+                        "tail=「${DiagnosticLog.tail(latestPartial)}」",
+                )
+                finalizeUtterance(partialBeforeKeyword.orEmpty())
                 return
             }
             when (error) {
@@ -432,7 +462,7 @@ class SpeechRecognizerWrapper(
                     } else {
                         QUICK_SILENCE_RESTART_DELAY_MS
                     }
-                    scheduleRestart(delayMs)
+                    scheduleRestart(delayMs, reason = "silence code=$error")
                 }
 
                 // 権限なし・言語非対応は再試行しても直らない。
@@ -442,13 +472,28 @@ class SpeechRecognizerWrapper(
                 -> failFatally(message)
 
                 // 連続再開時の「使用中」など一時的なエラー。回数を限って作り直す。
+                // code=11（接続切断）は即時再開で連続失敗しやすいため、
+                // 連続回数に応じて再開間隔を段階的に空ける（上限あり）。
                 else -> {
                     consecutiveErrors += 1
                     if (consecutiveErrors > MAX_CONSECUTIVE_ERRORS) {
                         failFatally(message)
                     } else {
                         commitLatestPartial()
-                        scheduleRestart(ERROR_RESTART_DELAY_MS)
+                        if (error == ERROR_SERVER_DISCONNECTED) {
+                            consecutiveDisconnects += 1
+                            val backoffMs = minOf(
+                                DISCONNECT_RESTART_BASE_DELAY_MS shl
+                                    (consecutiveDisconnects - 1).coerceAtMost(4),
+                                DISCONNECT_RESTART_MAX_DELAY_MS,
+                            )
+                            scheduleRestart(
+                                backoffMs,
+                                reason = "disconnect backoff #$consecutiveDisconnects",
+                            )
+                        } else {
+                            scheduleRestart(ERROR_RESTART_DELAY_MS, reason = "error code=$error")
+                        }
                     }
                 }
             }
@@ -476,6 +521,7 @@ class SpeechRecognizerWrapper(
         val text = candidates.firstOrNull().orEmpty()
         if (text.isEmpty()) return
         consecutiveErrors = 0
+        consecutiveDisconnects = 0
         cancelPendingFinalize()
         val matched = candidates.firstNotNullOfOrNull { candidate ->
             keywordMatcher.splitAtEndKeyword(candidate)?.let { candidate to it }
@@ -510,32 +556,59 @@ class SpeechRecognizerWrapper(
 
     /** セッション終了時の確定結果の処理。「オーバー」で終わっていれば確定、でなければ聞き続ける。 */
     private fun handleFinalResult(candidates: List<String>) {
+        val partial = latestPartial
         DiagnosticLog.add(
             "ASR",
             "results candidates=${candidates.size} " +
                 "over=${candidates.any { keywordMatcher.splitAtEndKeyword(it) != null }} " +
+                "partialOver=${keywordMatcher.splitAtEndKeyword(partial) != null} " +
                 "tail=「${DiagnosticLog.tail(candidates.firstOrNull().orEmpty())}」",
         )
         cancelPendingFinalize()
-        // 確定結果が空で返る端末があるため、その場合は直前の途中結果を採用する。
+        consecutiveDisconnects = 0
+        // 確定結果が空で返ることがある（2026-12-13実機ログ: partialで全文取得後に
+        // candidates=0）。その場合は直前の途中結果を最終候補として採用する。
+        // 確定候補があっても終話キーワードが落ちている場合は、途中結果側の
+        // 「オーバー」を採用して確定する（再開待ちで終話を取りこぼさない）。
+        val nonEmptyCandidates = candidates.filter { it.isNotEmpty() }
+        val adoptedPartialAsFinal = nonEmptyCandidates.isEmpty() && partial.isNotEmpty()
         val effectiveCandidates =
-            candidates.filter { it.isNotEmpty() }.ifEmpty { listOf(latestPartial) }
+            if (adoptedPartialAsFinal) listOf(partial) else nonEmptyCandidates
         latestPartial = ""
         val effective = effectiveCandidates.firstOrNull().orEmpty()
-        if (effective.isNotEmpty()) {
+        if (effective.isNotEmpty() || partial.isNotEmpty()) {
             consecutiveErrors = 0
             // 全候補を走査し、どれかが終話キーワードで終わっていれば確定する。
-            val before = effectiveCandidates.firstNotNullOfOrNull {
+            val beforeFromCandidates = effectiveCandidates.firstNotNullOfOrNull {
                 keywordMatcher.splitAtEndKeyword(it)
             }
+            val beforeFromPartial = keywordMatcher.splitAtEndKeyword(partial)
+            val before = beforeFromCandidates ?: beforeFromPartial
             if (before != null) {
+                if (beforeFromCandidates == null || adoptedPartialAsFinal) {
+                    DiagnosticLog.add(
+                        "ASR",
+                        "adopted partial as final (over) " +
+                            "candidates=${candidates.size} " +
+                            "tail=「${DiagnosticLog.tail(partial)}」",
+                    )
+                }
                 finalizeUtterance(before)
                 return
             }
-            accumulatedText.append(effective)
-            listener?.onPartialText(accumulatedText.toString())
+            if (adoptedPartialAsFinal) {
+                DiagnosticLog.add(
+                    "ASR",
+                    "adopted partial as final (no over, keep listening) " +
+                        "tail=「${DiagnosticLog.tail(partial)}」",
+                )
+            }
+            if (effective.isNotEmpty()) {
+                accumulatedText.append(effective)
+                listener?.onPartialText(accumulatedText.toString())
+            }
         }
-        scheduleRestart(RESTART_DELAY_MS)
+        scheduleRestart(RESTART_DELAY_MS, reason = "final result")
     }
 
     /** 発話を確定してリスナーに通知する。 */
@@ -556,6 +629,10 @@ class SpeechRecognizerWrapper(
     /** エラーでセッションを作り直す前に、途中結果を確定側へ移して欠落を防ぐ。 */
     private fun commitLatestPartial() {
         if (latestPartial.isNotEmpty()) {
+            DiagnosticLog.add(
+                "ASR",
+                "committed partial on restart tail=「${DiagnosticLog.tail(latestPartial)}」",
+            )
             accumulatedText.append(latestPartial)
             latestPartial = ""
         }
