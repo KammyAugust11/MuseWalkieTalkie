@@ -7,6 +7,7 @@ import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import org.eu.ankodayo.musewalkietalkie.DiagnosticLog
 import java.util.Locale
 import java.util.UUID
 
@@ -72,6 +73,7 @@ class TextToSpeechWrapper(
         val engine = tts
         if (status != TextToSpeech.SUCCESS || engine == null) {
             Log.e(TAG, "TextToSpeech initialization failed: status=$status")
+            DiagnosticLog.add("TTS", "init failed status=$status")
             isReady = false
             initFailed = true
             // 初期化前に依頼されていた読み上げは実行できないので、エラーとして返す
@@ -103,6 +105,7 @@ class TextToSpeechWrapper(
                 .build(),
         )
         isReady = true
+        DiagnosticLog.add("TTS", "init ok")
 
         // 初期化完了前にspeak()が呼ばれていた場合はここで読み上げる。
         pendingText?.let { text ->
@@ -122,6 +125,7 @@ class TextToSpeechWrapper(
      *   出さないために使う。
      */
     fun speak(text: String, listener: Listener, appendEndKeyword: Boolean = true) {
+        DiagnosticLog.add("TTS", "speak requested len=${text.length} endKeyword=$appendEndKeyword")
         this.listener = listener
         val withEndKeyword = if (appendEndKeyword) buildSpeechText(text) else text.trim()
         if (initFailed) {
@@ -133,6 +137,7 @@ class TextToSpeechWrapper(
             return
         }
         if (!isReady) {
+            DiagnosticLog.add("TTS", "not ready yet; queued as pending")
             pendingText = withEndKeyword
             return
         }
@@ -141,6 +146,7 @@ class TextToSpeechWrapper(
 
     /** 読み上げ中であれば即時停止する（発話権の移譲は呼び出し側の責務）。 */
     fun stopSpeaking() {
+        DiagnosticLog.add("TTS", "stopSpeaking")
         // 停止した発話の完了通知が遅れて届いても無視されるよう、先にIDを消す。
         currentUtteranceId = null
         pendingText = null
@@ -168,6 +174,7 @@ class TextToSpeechWrapper(
     private fun speakInternal(text: String) {
         val utteranceId = UUID.randomUUID().toString()
         currentUtteranceId = utteranceId
+        DiagnosticLog.add("TTS", "speak start len=${text.length}")
         val result = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
         if (result != TextToSpeech.SUCCESS) {
             Log.e(TAG, "speak() was rejected: result=$result")
@@ -194,22 +201,28 @@ class TextToSpeechWrapper(
     }
 
     private fun createProgressListener() = object : UtteranceProgressListener() {
-        override fun onStart(utteranceId: String?) {}
+        override fun onStart(utteranceId: String?) {
+            DiagnosticLog.add("TTS", "onStart")
+        }
 
         override fun onDone(utteranceId: String?) {
+            DiagnosticLog.add("TTS", "onDone")
             notifyFinished(utteranceId)
         }
 
         @Deprecated("Deprecated in API, required override for older SDKs")
         override fun onError(utteranceId: String?) {
+            DiagnosticLog.add("TTS", "onError")
             notifyError(utteranceId, "読み上げエラーが発生しました")
         }
 
         override fun onError(utteranceId: String?, errorCode: Int) {
+            DiagnosticLog.add("TTS", "onError code=$errorCode")
             notifyError(utteranceId, "読み上げエラーが発生しました (code=$errorCode)")
         }
 
         override fun onStop(utteranceId: String?, interrupted: Boolean) {
+            DiagnosticLog.add("TTS", "onStop interrupted=$interrupted")
             // stopSpeaking()による手動停止。VoiceConversationControllerはボタン操作の
             // ハンドラ内で直接LISTENINGへ遷移させるため、ここでは追加通知は行わない。
         }

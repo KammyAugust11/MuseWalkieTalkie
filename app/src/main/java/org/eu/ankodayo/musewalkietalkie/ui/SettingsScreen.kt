@@ -1,6 +1,11 @@
 package org.eu.ankodayo.musewalkietalkie.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.widget.Toast
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -8,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -17,6 +23,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -24,7 +32,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import org.eu.ankodayo.musewalkietalkie.DiagnosticLog
 import org.eu.ankodayo.musewalkietalkie.client.BridgeSettings
 
 /**
@@ -120,6 +130,76 @@ fun SettingsScreen(
         ) {
             Text("URLとセレクタを保存")
         }
+
+        Spacer(modifier = Modifier.height(24.dp))
+        HorizontalDivider()
+        Spacer(modifier = Modifier.height(16.dp))
+        DiagnosticLogSection()
+    }
+}
+
+/**
+ * 診断ログ表示。通話経路の再接続や認識の再開がどこで起きているかを
+ * 実機で確認し、コピーして共有できるようにする（直近200件、メモリ保持）。
+ */
+@Composable
+private fun DiagnosticLogSection() {
+    val context = LocalContext.current
+    val entries by DiagnosticLog.entries.collectAsState()
+    val logScrollState = rememberScrollState()
+    // 新しい記録が増えたら末尾へ寄せる（会話しながら開いた場合用）。
+    LaunchedEffect(entries.size) {
+        logScrollState.scrollTo(logScrollState.maxValue)
+    }
+
+    Text("診断ログ", style = MaterialTheme.typography.titleMedium)
+    Text(
+        "会話中の状態遷移・Bluetooth通話経路・音声認識・読み上げ・送信の記録です。" +
+            "不安定な挙動があったら、ここをコピーして共有してください（本文の全文は入りません）。",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Spacer(modifier = Modifier.height(8.dp))
+    Row(modifier = Modifier.fillMaxWidth()) {
+        Button(
+            onClick = {
+                val clipboard =
+                    context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                clipboard?.setPrimaryClip(
+                    ClipData.newPlainText("MuseWalkieTalkie診断ログ", DiagnosticLog.snapshotText()),
+                )
+                Toast.makeText(context, "診断ログをコピーしました", Toast.LENGTH_SHORT).show()
+            },
+            modifier = Modifier.weight(1f),
+        ) {
+            Text("ログをコピー")
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Button(
+            onClick = { DiagnosticLog.clear() },
+            modifier = Modifier.weight(1f),
+        ) {
+            Text("ログを消去")
+        }
+    }
+    Spacer(modifier = Modifier.height(8.dp))
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(320.dp)
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .verticalScroll(logScrollState)
+            .padding(8.dp),
+    ) {
+        Text(
+            text = if (entries.isEmpty()) {
+                "（まだ記録がありません。会話をすると記録されます）"
+            } else {
+                entries.joinToString("\n")
+            },
+            style = MaterialTheme.typography.bodySmall,
+            fontFamily = FontFamily.Monospace,
+        )
     }
 }
 

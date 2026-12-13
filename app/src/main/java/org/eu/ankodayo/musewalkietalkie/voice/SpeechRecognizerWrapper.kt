@@ -10,6 +10,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Log
+import org.eu.ankodayo.musewalkietalkie.DiagnosticLog
 
 /**
  * Android標準 [SpeechRecognizer] のラッパー。
@@ -121,6 +122,12 @@ class SpeechRecognizerWrapper(
     /** セッション番号。古いセッションからの遅延コールバックを無視するために使う。 */
     private var sessionId = 0
     private var consecutiveErrors = 0
+
+    /** 自動再リスニングの回数（診断ログ用）。start() でリセットする。 */
+    private var restartCount = 0
+
+    /** 途中結果ログの間引き用（最後に記録した時刻）。 */
+    private var lastPartialLogAtMs = 0L
     private var pendingRestart: Runnable? = null
     private var pendingFinalize: Runnable? = null
 
@@ -138,11 +145,16 @@ class SpeechRecognizerWrapper(
             mainHandler.post { start(listener) }
             return
         }
-        if (isListening) return
+        if (isListening) {
+            DiagnosticLog.add("ASR", "start ignored (already listening)")
+            return
+        }
+        DiagnosticLog.add("ASR", "start")
         this.listener = listener
         accumulatedText.setLength(0)
         latestPartial = ""
         consecutiveErrors = 0
+        restartCount = 0
         if (!isAvailable) {
             listener.onError("この端末では音声認識が利用できません")
             return
@@ -157,6 +169,7 @@ class SpeechRecognizerWrapper(
             mainHandler.post { stop() }
             return
         }
+        DiagnosticLog.add("ASR", "stop restarts=$restartCount")
         isListening = false
         cancelPendingTasks()
         destroyRecognizer()
@@ -180,6 +193,7 @@ class SpeechRecognizerWrapper(
         destroyRecognizer()
         latestPartial = ""
         val id = ++sessionId
+        DiagnosticLog.add("ASR", "beginSession #$id restarts=$restartCount")
         try {
             val r = SpeechRecognizer.createSpeechRecognizer(appContext)
             recognizer = r
@@ -188,6 +202,7 @@ class SpeechRecognizerWrapper(
             r.startListening(buildIntent())
         } catch (e: Exception) {
             Log.e(TAG, "startListening failed", e)
+            DiagnosticLog.add("ASR", "startListening failed: ${e.javaClass.simpleName}: ${e.message}")
             failFatally("音声認識の開始に失敗しました:${e.message}")
         }
     }
@@ -208,6 +223,8 @@ class SpeechRecognizerWrapper(
         }
 
     private fun scheduleRestart(delayMs: Long) {
+        restartCount += 1
+        DiagnosticLog.add("ASR", "scheduleRestart #$restartCount delayMs=$delayMs")
         cancelPendingRestart()
         val task = Runnable {
             pendingRestart = null
@@ -285,6 +302,7 @@ class SpeechRecognizerWrapper(
     }
 
     private fun failFatally(message: String) {
+        DiagnosticLog.add("ASR", "fatal: $message restarts=$restartCount")
         isListening = false
         cancelPendingTasks()
         destroyRecognizer()
@@ -298,15 +316,20 @@ class SpeechRecognizerWrapper(
         private fun isStale() = id != sessionId || !isListening
 
         override fun onReadyForSpeech(params: Bundle?) {
+            // 頭切れ切り分け用: ここより前に話し始めると頭が欠ける可能性がある。
+            DiagnosticLog.add("ASR", "onReadyForSpeech session=#$id")
             // 開始ビープは鳴り終わっているので音量を戻す。
             restoreBeep()
         }
 
-        override fun onBeginningOfSpeech() {}
+        override fun onBeginningOfSpeech() {
+            DiagnosticLog.add("ASR", "onBeginningOfSpeech session=#$id")
+        }
         override fun onRmsChanged(rmsdB: Float) {}
         override fun onBufferReceived(buffer: ByteArray?) {}
 
         override fun onEndOfSpeech() {
+            DiagnosticLog.add("ASR", "onEndOfSpeech session=#$id")
             // 終了ビープを拾うため、結果が返るまでの間だけ再び音量を絞る。
             duckBeep()
         }
@@ -318,6 +341,11 @@ class SpeechRecognizerWrapper(
             restoreBeep()
             val message = describeError(error)
             Log.w(TAG, "recognition error:$message")
+            DiagnosticLog.add(
+                "ASR",
+                "onError code=$error ($message) session=#$id consecutive=$consecutiveErrors " +
+                    "pendingFinalize=${pendingFinalize != null} tail=「${DiagnosticLog.tail(latestPartial)}」",
+            )
             // 終話確定待ちの最中にセッションが落ちた場合は、待たずにそのまま確定する。
             if (pendingFinalize != null) {
                 val before = splitAtEndKeyword(latestPartial).orEmpty()
@@ -377,6 +405,16 @@ class SpeechRecognizerWrapper(
         val matched = candidates.firstNotNullOfOrNull { candidate ->
             splitAtEndKeyword(candidate)?.let { candidate to it }
         }
+        // 途中結果は頻繁に来るため、終話一致時か1秒に1回だけ記録する。
+        val nowMs = System.currentTimeMillis()
+        if (matched != null || nowMs - lastPartialLogAtMs >= 1_000L) {
+            lastPartialLogAtMs = nowMs
+            DiagnosticLog.add(
+                "ASR",
+                "partial candidates=${candidates.size} over=${matched != null} " +
+                    "tail=「${DiagnosticLog.tail(text)}」",
+            )
+        }
         // 終話候補があれば、その候補を最新途中結果として保持する
         // （確定待ち中にエラーで落ちた場合の確定処理がこれを使う）。
         latestPartial = matched?.first ?: text
@@ -397,6 +435,12 @@ class SpeechRecognizerWrapper(
 
     /** セッション終了時の確定結果の処理。「オーバー」で終わっていれば確定、でなければ聞き続ける。 */
     private fun handleFinalResult(candidates: List<String>) {
+        DiagnosticLog.add(
+            "ASR",
+            "results candidates=${candidates.size} " +
+                "over=${candidates.any { splitAtEndKeyword(it) != null }} " +
+                "tail=「${DiagnosticLog.tail(candidates.firstOrNull().orEmpty())}」",
+        )
         cancelPendingFinalize()
         // 確定結果が空で返る端末があるため、その場合は直前の途中結果を採用する。
         val effectiveCandidates =
@@ -420,6 +464,11 @@ class SpeechRecognizerWrapper(
     /** 発話を確定してリスナーに通知する。 */
     private fun finalizeUtterance(beforeKeyword: String) {
         val finalText = (accumulatedText.toString() + beforeKeyword).trim()
+        DiagnosticLog.add(
+            "ASR",
+            "finalized len=${finalText.length} restarts=$restartCount " +
+                "tail=「${DiagnosticLog.tail(finalText)}」",
+        )
         isListening = false
         latestPartial = ""
         cancelPendingTasks()

@@ -7,6 +7,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
 import android.util.Log
+import org.eu.ankodayo.musewalkietalkie.DiagnosticLog
 
 /**
  * 会話中だけ Bluetooth ヘッドセットの通話回線（HFP/SCO）へ音声を寄せるための
@@ -52,6 +53,7 @@ class BluetoothCallAudio(context: Context) {
      * デバイスが無い・権限が無い・失敗した場合は何もせず、従来動作のままになる。
      */
     fun start() {
+        DiagnosticLog.add("BT", "start")
         wantsRouting = true
         reassert()
     }
@@ -77,12 +79,25 @@ class BluetoothCallAudio(context: Context) {
                     current?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO &&
                     am.mode == AudioManager.MODE_IN_COMMUNICATION
                 ) {
+                    DiagnosticLog.add(
+                        "BT",
+                        "reassert ok device=${current?.productName} type=${current.type} mode=${am.mode}",
+                    )
                     return // 実測でも通話経路のまま。何もしない。
                 }
                 if (isRouting) {
                     Log.w(
                         TAG,
                         "call route lost (device=${current?.type}, mode=${am.mode}); re-applying",
+                    )
+                    DiagnosticLog.add(
+                        "BT",
+                        "route lost device=${current?.productName} type=${current?.type} mode=${am.mode}; re-applying",
+                    )
+                } else {
+                    DiagnosticLog.add(
+                        "BT",
+                        "reassert apply device=${current?.productName} type=${current?.type} mode=${am.mode}",
                     )
                 }
                 isRouting = false
@@ -92,8 +107,13 @@ class BluetoothCallAudio(context: Context) {
                     am.mode == AudioManager.MODE_IN_COMMUNICATION &&
                     am.isBluetoothScoOn
                 ) {
+                    DiagnosticLog.add("BT", "reassert ok (legacy) mode=${am.mode} scoOn=true")
                     return
                 }
+                DiagnosticLog.add(
+                    "BT",
+                    "reassert apply (legacy) mode=${am.mode} scoOn=${am.isBluetoothScoOn}",
+                )
                 isRouting = false
                 startLegacy(am)
             }
@@ -101,6 +121,7 @@ class BluetoothCallAudio(context: Context) {
             // BLUETOOTH_CONNECT未許可（SecurityException）など。
             // 途中まで変えた可能性のあるモードを戻し、従来動作にフォールバックする。
             Log.w(TAG, "failed to apply Bluetooth call audio", e)
+            DiagnosticLog.add("BT", "reassert failed: ${e.javaClass.simpleName}: ${e.message}")
             if (!isRouting) {
                 try {
                     am.mode = AudioManager.MODE_NORMAL
@@ -114,6 +135,7 @@ class BluetoothCallAudio(context: Context) {
     /** ルーティングを解除し、音声モードを通常へ戻す。未開始なら何もしない。 */
     fun stop() {
         if (!wantsRouting && !isRouting) return
+        DiagnosticLog.add("BT", "stop")
         // 先に意図を落とす（解除に伴うデバイス変更通知で再適用しないため）。
         wantsRouting = false
         isRouting = false
@@ -128,6 +150,7 @@ class BluetoothCallAudio(context: Context) {
             am.mode = AudioManager.MODE_NORMAL
         } catch (e: Exception) {
             Log.w(TAG, "failed to stop Bluetooth call audio", e)
+            DiagnosticLog.add("BT", "stop failed: ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
@@ -144,6 +167,10 @@ class BluetoothCallAudio(context: Context) {
                 isRouting
             ) {
                 Log.w(TAG, "communication device changed away from SCO: ${device?.type}")
+                DiagnosticLog.add(
+                    "BT",
+                    "device changed away from SCO: ${device?.productName} type=${device?.type}",
+                )
                 isRouting = false
             }
         }
@@ -166,25 +193,39 @@ class BluetoothCallAudio(context: Context) {
     private fun startModern(am: AudioManager) {
         val scoDevice = am.availableCommunicationDevices.firstOrNull {
             it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-        } ?: return // ヘッドセット未接続なら、モード変更も含め何もしない。
+        }
+        if (scoDevice == null) {
+            // ヘッドセット未接続なら、モード変更も含め何もしない。
+            DiagnosticLog.add("BT", "no SCO device available; keeping normal route")
+            return
+        }
         registerDeviceChangedListener(am)
         am.mode = AudioManager.MODE_IN_COMMUNICATION
         if (am.setCommunicationDevice(scoDevice)) {
             isRouting = true
+            DiagnosticLog.add(
+                "BT",
+                "setCommunicationDevice ok device=${scoDevice.productName} mode=${am.mode}",
+            )
         } else {
             am.mode = AudioManager.MODE_NORMAL
             Log.w(TAG, "setCommunicationDevice was rejected")
+            DiagnosticLog.add("BT", "setCommunicationDevice rejected device=${scoDevice.productName}")
         }
     }
 
     // API 30以下: ヘッドセットの接続を確認してから、従来方式でSCOを開く。
     @Suppress("DEPRECATION")
     private fun startLegacy(am: AudioManager) {
-        if (!isHeadsetConnected()) return
+        if (!isHeadsetConnected()) {
+            DiagnosticLog.add("BT", "no headset connected (legacy); keeping normal route")
+            return
+        }
         am.mode = AudioManager.MODE_IN_COMMUNICATION
         am.startBluetoothSco()
         am.isBluetoothScoOn = true
         isRouting = true
+        DiagnosticLog.add("BT", "startBluetoothSco (legacy) mode=${am.mode}")
     }
 
     @Suppress("DEPRECATION")

@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import org.eu.ankodayo.musewalkietalkie.DiagnosticLog
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -253,19 +254,24 @@ class WebViewMuseConversationClient(
     override suspend fun preflight(): MuseBridgeException? = withContext(Dispatchers.Main.immediate) {
         try {
             ensureChatReady()
+            DiagnosticLog.add("WEB", "preflight ok")
             null
         } catch (e: MuseBridgeException) {
+            DiagnosticLog.add("WEB", "preflight failed kind=${e.kind}")
             setNotice(e.spokenMessage)
             e
         }
     }
 
     override suspend fun send(userUtterance: String): String = withContext(Dispatchers.Main.immediate) {
+        DiagnosticLog.add("WEB", "webview send start len=${userUtterance.length}")
         try {
             ensureChatReady()
             val reply = sendAndAwaitReply(userUtterance)
+            DiagnosticLog.add("WEB", "webview reply len=${reply.length}")
             reply
         } catch (e: MuseBridgeException) {
+            DiagnosticLog.add("WEB", "webview send failed kind=${e.kind}")
             Log.w(TAG, "bridge failure: ${e.kind} ${e.detail}")
             setNotice(e.spokenMessage)
             throw e
@@ -299,7 +305,8 @@ class WebViewMuseConversationClient(
 
         view.requestFocus()
         when (val result = evaluate("${MuseBridgeScripts.SEND}($config)")) {
-            "STARTED" -> Unit
+            "STARTED" -> DiagnosticLog.add("WEB", "send script STARTED, awaiting reply")
+
             "NO_INPUT" -> throw noInput()
             "NO_BRIDGE" -> throw MuseBridgeException(
                 MuseBridgeException.Kind.NOT_READY,
@@ -421,7 +428,13 @@ class WebViewMuseConversationClient(
         }
         if (json.optString("nonce") != nonce) return // 合言葉が違う通知は捨てる
 
-        when (json.optString("type")) {
+        val bridgeType = json.optString("type")
+        DiagnosticLog.add(
+            "WEB",
+            "bridge message type=$bridgeType" +
+                if (bridgeType == "done") " len=${json.optString("text").trim().length}" else "",
+        )
+        when (bridgeType) {
             "sent" -> setNotice("")
             "started" -> Unit
             "need_enter" -> pressEnter()
@@ -437,6 +450,7 @@ class WebViewMuseConversationClient(
                 if (!deferred.isCompleted) deferred.complete(text)
             }
             "error" -> {
+                DiagnosticLog.add("WEB", "bridge error code=${json.optString("code")}")
                 val error = when (json.optString("code")) {
                     "NOT_SENT" -> MuseBridgeException(
                         MuseBridgeException.Kind.NOT_SENT,

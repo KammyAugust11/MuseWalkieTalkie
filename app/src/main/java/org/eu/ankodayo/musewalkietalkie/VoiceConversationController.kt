@@ -138,11 +138,14 @@ class VoiceConversationController(
 
     /** 画面の「会話を開始」ボタン。IDLE状態からのみ有効。 */
     fun startConversation() {
+        DiagnosticLog.add("STATE", "startConversation requested mock=${bridgeSettings.useMock}")
         if (_uiState.value.conversationState != ConversationState.IDLE) return
         if (startJob?.isActive == true) return // 接続確認中の二度押しを無視する
         startJob = viewModelScope.launch {
             // 先にMuse側と会話できる状態かを確かめる（ログイン切れ・画面変更の検出）。
+            DiagnosticLog.add("WEB", "preflight start")
             val problem = client.preflight()
+            DiagnosticLog.add("WEB", "preflight result=${problem?.kind ?: "ok"}")
             if (_uiState.value.conversationState != ConversationState.IDLE) return@launch
             if (problem != null) {
                 appendEntry(ConversationEntry.Speaker.SYSTEM, "(${problem.spokenMessage})")
@@ -172,6 +175,7 @@ class VoiceConversationController(
      *  - IDLE/SENDING中: 何もしない（ボタンはUI側でdisabledにする）
      */
     fun onMainButtonPressed() {
+        DiagnosticLog.add("STATE", "main button in ${_uiState.value.conversationState}")
         when (_uiState.value.conversationState) {
             ConversationState.LISTENING -> finalizeAndSend(speechRecognizer.currentAccumulatedText())
             ConversationState.SPEAKING -> stopSpeakingAndListen()
@@ -196,9 +200,7 @@ class VoiceConversationController(
         cancelMicOpen()
         cancelRecordingTimeout()
         bluetoothCallAudio.stop()
-        _uiState.update {
-            it.copy(conversationState = ConversationState.IDLE, liveRecognizedText = "")
-        }
+        transition(ConversationState.IDLE, "goIdle") { it.copy(liveRecognizedText = "") }
     }
 
     // ---- SPEAKING -------------------------------------------------------
@@ -211,7 +213,7 @@ class VoiceConversationController(
         idleAfterSpeaking = thenIdle
         // ここでerrorMessageを消さない（直前に出した「送信に失敗しました」等が
         // 画面に表示される前に消えてしまうため）。消すのは表示後のclearError()に任せる。
-        _uiState.update { it.copy(conversationState = ConversationState.SPEAKING) }
+        transition(ConversationState.SPEAKING, "speak len=${text.length} thenIdle=$thenIdle")
         // 読み上げ前に通話経路を実測し、外れていれば開き直す
         // （2回目以降の読み上げが音楽経路へ落ちる症状への対策）。
         bluetoothCallAudio.reassert()
@@ -263,15 +265,11 @@ class VoiceConversationController(
         if (!_uiState.value.isMicPermissionGranted) {
             postError("マイク権限が必要です")
             bluetoothCallAudio.stop()
-            _uiState.update { it.copy(conversationState = ConversationState.IDLE) }
+            transition(ConversationState.IDLE, "mic permission missing")
             return
         }
-        _uiState.update {
-            it.copy(
-                conversationState = ConversationState.LISTENING,
-                liveRecognizedText = "",
-                remainingRecordingMs = RECORDING_TIME_LIMIT_MS,
-            )
+        transition(ConversationState.LISTENING, "mic open") {
+            it.copy(liveRecognizedText = "", remainingRecordingMs = RECORDING_TIME_LIMIT_MS)
         }
         // 録音開始前にも通話経路を実測し、外れていれば開き直す
         // （読み上げ中・認識セッション終了時に経路が外れることがあるため）。
@@ -294,8 +292,8 @@ class VoiceConversationController(
                     cancelRecordingTimeout()
                     speechRecognizer.stop()
                     bluetoothCallAudio.stop()
-                    _uiState.update {
-                        it.copy(conversationState = ConversationState.IDLE, liveRecognizedText = "")
+                    transition(ConversationState.IDLE, "asr fatal error") {
+                        it.copy(liveRecognizedText = "")
                     }
                 }
             },
@@ -315,6 +313,7 @@ class VoiceConversationController(
                 val remaining = RECORDING_TIME_LIMIT_MS - (i + 1) * TICK_INTERVAL_MS
                 _uiState.update { it.copy(remainingRecordingMs = remaining.coerceAtLeast(0)) }
             }
+            DiagnosticLog.add("STATE", "recording timeout (60s)")
             // 60秒経過：逃げ道としてここまでの認識内容を強制確定して送信する。
             if (_uiState.value.conversationState == ConversationState.LISTENING) {
                 // このジョブ自身をキャンセルしないよう、先に参照を外してから確定処理へ進む。
@@ -337,6 +336,10 @@ class VoiceConversationController(
         cancelRecordingTimeout()
         speechRecognizer.stop()
         val trimmed = utterance.trim()
+        DiagnosticLog.add(
+            "STATE",
+            "finalizeAndSend len=${trimmed.length} tail=「${DiagnosticLog.tail(trimmed)}」",
+        )
 
         if (trimmed.isEmpty()) {
             handleEmptyUtterance()
@@ -344,17 +347,19 @@ class VoiceConversationController(
         }
 
         emptyTurnCount = 0
-        _uiState.update {
-            it.copy(conversationState = ConversationState.SENDING, liveRecognizedText = "")
+        transition(ConversationState.SENDING, "send len=${trimmed.length}") {
+            it.copy(liveRecognizedText = "")
         }
         appendEntry(ConversationEntry.Speaker.USER, trimmed)
         viewModelScope.launch {
+            DiagnosticLog.add("WEB", "send start len=${trimmed.length} mock=${bridgeSettings.useMock}")
             val response = try {
                 client.send(trimmed)
             } catch (e: CancellationException) {
                 // 画面終了などによる中断。エラー扱いにせずそのまま終了する。
                 throw e
             } catch (e: MuseBridgeException) {
+                DiagnosticLog.add("WEB", "send failed kind=${e.kind}")
                 handleBridgeFailure(e)
                 return@launch
             } catch (e: Exception) {
@@ -367,6 +372,7 @@ class VoiceConversationController(
                 )
                 return@launch
             }
+            DiagnosticLog.add("WEB", "reply received len=${response.length}")
             if (response.isBlank()) {
                 handleBridgeFailure(
                     MuseBridgeException(MuseBridgeException.Kind.NO_REPLY, "あんこから応答がありません"),
@@ -416,6 +422,7 @@ class VoiceConversationController(
      * マイクを開け続けないよう、会話を終えて待機に戻す。
      */
     private fun handleEmptyUtterance() {
+        DiagnosticLog.add("STATE", "empty utterance count=${emptyTurnCount + 1}")
         emptyTurnCount += 1
         _uiState.update { it.copy(liveRecognizedText = "") }
         if (emptyTurnCount >= MAX_EMPTY_TURNS) {
@@ -425,7 +432,7 @@ class VoiceConversationController(
                 "(発話がないため待機に戻りました。「会話を開始」で再開できます)",
             )
             bluetoothCallAudio.stop()
-            _uiState.update { it.copy(conversationState = ConversationState.IDLE) }
+            transition(ConversationState.IDLE, "empty turns limit")
             return
         }
         // 聞き返しはアプリ自身の声なので、あんこの発言としては記録しない。
@@ -434,11 +441,25 @@ class VoiceConversationController(
     }
 
     // ---- ヘルパー ----------------------------------------------------------
+    /** 状態遷移を診断ログに残してからUI状態を更新する。 */
+    private fun transition(
+        to: ConversationState,
+        reason: String,
+        extra: (UiState) -> UiState = { it },
+    ) {
+        val from = _uiState.value.conversationState
+        if (from != to) {
+            DiagnosticLog.add("STATE", "$from -> $to ($reason)")
+        }
+        _uiState.update { extra(it.copy(conversationState = to)) }
+    }
+
     private fun appendEntry(speaker: ConversationEntry.Speaker, text: String) {
         _uiState.update { it.copy(entries = it.entries + ConversationEntry(speaker, text)) }
     }
 
     private fun postError(message: String) {
+        DiagnosticLog.add("STATE", "error: $message")
         _uiState.update { it.copy(errorMessage = message) }
     }
 
